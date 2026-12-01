@@ -177,6 +177,8 @@ export interface CallSnapshot extends ModelStatus {
   answerForwarded?: AnswerForwarded;
   /** Writer lock: the worktree root this queued call waits for and the call that holds it ("<wid>/<key>"). */
   writerWait?: { root: string; holder: string };
+  /** External router backpressure wait recorded by `slot-wait{router:true,reason,since}`. */
+  routerWait?: { since: number; reason: string };
   /** Notes (send kind "notify") recorded for this call while it was not running; its next follow-up carries them. */
   notesPending?: number;
   /** Why a queued call does not start, when the orchestrator ledger says so (see queueWait); readers add it. */
@@ -337,7 +339,7 @@ function snapshotReducer(wid: string, entries: readonly Entry[]) {
         const call = calls.get(String(e.call)); if (!call) continue;
         // An execution waits for a provider slot and memory before it launches; it is running once `selected` says so
         // (otherwise a call still waiting for a slot reads "thinking · 2m").
-        call.exec = String(e.exec); delete call.poolWait; delete call.usedModel; delete call.virtualModel; call.phase = "queued"; call.startedAt ??= e.ts; call.lastActivity = e.ts; byExec.set(call.exec, call);
+        call.exec = String(e.exec); delete call.poolWait; delete call.routerWait; delete call.usedModel; delete call.virtualModel; call.phase = "queued"; call.startedAt ??= e.ts; call.lastActivity = e.ts; byExec.set(call.exec, call);
         if (!call.answered) { delete call.hibernated; hibernating.delete(call.callId); }
       } else if (e.type === "command-intent") {
         // A command call runs from its intent until its seal; it never has an `exec`, so nothing treats it as an execution.
@@ -355,8 +357,16 @@ function snapshotReducer(wid: string, entries: readonly Entry[]) {
       } else if (e.type === "slot-wait") {
         const call = byExec.get(String(e.exec));
         if (call && call.exec === e.exec) {
-          if (e.model) call.poolWait = { since: Number(e.since), model: modelName(e.model), ...(typeof e.pool === "string" ? { pool: e.pool } : {}), free: [] };
-          else delete call.poolWait;
+          if (e.router) {
+            call.routerWait = { since: Number(e.since) || e.ts, reason: String(e.reason ?? "backpressure") };
+            delete call.poolWait;
+          } else if (e.model) {
+            call.poolWait = { since: Number(e.since), model: modelName(e.model), ...(typeof e.pool === "string" ? { pool: e.pool } : {}), free: [] };
+            delete call.routerWait;
+          } else {
+            delete call.poolWait;
+            delete call.routerWait;
+          }
         }
       } else if (e.type === "spilled") {
         const call = byExec.get(String(e.exec));
@@ -417,7 +427,7 @@ function snapshotReducer(wid: string, entries: readonly Entry[]) {
         if (call && hibernating.get(call.callId) === e.exec) call.hibernated = true;
       } else if (e.type === "selected") {
         const call = byExec.get(String(e.exec)), m = e.model as { provider?: string; id?: string } | undefined;
-        if (call && call.exec === e.exec && m) { call.model = m.provider ? `${m.provider}/${m.id}` : m.id; call.selectedModel = call.model; delete call.poolWait; delete call.usedModel; delete call.virtualModel; }
+        if (call && call.exec === e.exec && m) { call.model = m.provider ? `${m.provider}/${m.id}` : m.id; call.selectedModel = call.model; delete call.poolWait; delete call.routerWait; delete call.usedModel; delete call.virtualModel; }
         if (call && call.exec === e.exec && call.phase === "queued") {
           call.phase = "running"; delete call.answered; delete call.hibernated; hibernating.delete(call.callId);
         }
@@ -450,7 +460,7 @@ function snapshotReducer(wid: string, entries: readonly Entry[]) {
         const usage = (e.result as CallResult | undefined)?.usage;
         if (usage) sealedUsage.set(String(e.call), usage);
         const call = calls.get(String(e.call)); if (!call) continue;
-        call.phase = "sealed"; call.result = e.result as CallResult; call.endedAt = e.ts; delete call.answered; delete call.hibernated; delete call.writerWait; delete call.poolWait; hibernating.delete(call.callId);
+        call.phase = "sealed"; call.result = e.result as CallResult; call.endedAt = e.ts; delete call.answered; delete call.hibernated; delete call.writerWait; delete call.poolWait; delete call.routerWait; hibernating.delete(call.callId);
       } else if (isEntry(e, JT.attention)) {
         const item = e.item;
         attention.push(item);
@@ -493,7 +503,7 @@ function snapshotReducer(wid: string, entries: readonly Entry[]) {
     const usageOf = (callId: string) => sealedUsage.get(callId) ?? live.get(callId);
     const counts: Record<CallPhase, number> = { queued: 0, running: 0, asking: 0, sealed: 0 };
     for (const c of list) {
-      if (c.phase !== "sealed" && c.phase !== "queued") delete c.poolWait;
+      if (c.phase !== "sealed" && c.phase !== "queued") { delete c.poolWait; delete c.routerWait; }
       counts[c.phase]++;
       const ended = endedAtSeal.get(c.callId);
       if (ended?.procs.length) c.endedAtSeal = structuredClone(ended.procs);
@@ -555,7 +565,9 @@ const folds = new Map<string, { wid: string; length: number; last?: Entry; reduc
 const derived = new WeakMap<readonly Entry[], { wid: string; snapshot: WorkflowSnapshot }>();
 export function workflowSnapshot(home: string, wid: string, ledger?: string): WorkflowSnapshot {
   const base = workflowDigest(home, wid, ledger).snapshot;
-  const wf = base.calls.some(c => c.poolWait || c.phase === "queued") ? withLedgerFacts(base, readerLedger(home).state.state) : base;
+  const wf = base.calls.some(c => c.poolWait || c.phase === "queued")
+    ? (() => { const rl = readerLedger(home).state; return withLedgerFacts(base, rl.state, rl.origins); })()
+    : base;
   const planned = plannedTotal(home, wid, wf.rev);
   return planned === undefined ? wf : { ...wf, planned };
 }
@@ -956,27 +968,120 @@ const startingChecks = new WeakMap<object, { at: number; alive: boolean }>();
 export function queuedText(w: QueueWait, now = Date.now(), span: (ms: number) => string = age): string {
   return w.reason === "starting" ? `orchestrator starting (${span(now - (w.since ?? now))})` : w.detail;
 }
-/** Why a queued call waits, from what the orchestrator ledger records (precedence as events/waiting.ts): the
- *  orchestrator still recovering; every candidate provider used up and not admitted now; the writer lock of its worktree;
- *  every candidate provider full. Undefined when none is known: a call is never said to wait for a slot without a full
- *  provider (memory headroom and an admission in progress look the same from here). Candidates: the provider it waits
- *  for to resume on, else those of the model or pool it asked for (else the configured default). */
-export function queueWait(c: CallSnapshot, state: LedgerState, now = Date.now(), starting = orchestratorStarting(state)): QueueWait | undefined {
+/** Whether local provider slot & provider-exhaustion accounting governs queued calls under `settings`. */
+export function localSlotAccounting(settings: OrchestratorConfig | undefined): boolean {
+  return !settings?.router || settings.router.holdProviderSlots === true;
+}
+
+export interface QueuedWaitParams {
+  now: number;
+  localSlots: boolean;
+  providers?: readonly string[];
+  exhausted?: ReadonlyMap<string, Exhaustion>;
+  writerWait?: { root: string; holder?: string; since?: number };
+  routerWait?: { since: number; reason: string };
+  maxRunning?: { held: number; limit: number };
+  maxWipPerOrigin?: { held: number; limit: number };
+  full?: boolean;
+  slotLines?: string;
+  execSince?: number;
+  graceMs?: number;
+}
+export type QueuedWaitDecision =
+  | { kind: "provider-exhausted"; providers: readonly string[]; entries: readonly (readonly [string, Exhaustion])[]; since: number }
+  | { kind: "writer-lock"; root: string; holder?: string; since?: number }
+  | { kind: "router"; reason: string; since: number }
+  | { kind: "max-running"; held: number; limit: number; since?: number }
+  | { kind: "max-wip-per-origin"; held: number; limit: number; since?: number }
+  | { kind: "slot"; lines?: string; since?: number };
+
+/** Shared wait-reason precedence for a queued call (reused by both `queueWait` here and `whyWaiting` in events/waiting.ts).
+ *  Local provider exhaustion and local provider slot saturation are considered only when `localSlots` applies, and
+ *  an active `routerWait` suppresses local provider exhaustion so both views always agree. */
+export function queuedWaitDecision(p: QueuedWaitParams): QueuedWaitDecision | undefined {
+  const providers = [...new Set(p.providers ?? [])];
+  if (p.localSlots && !p.routerWait && p.exhausted?.size && providers.length) {
+    const all = providers.map(name => [name, p.exhausted!.get(name)] as const);
+    if (all.every(([, x]) => x && (p.now < x.nextTry || x.probe !== undefined))) {
+      return { kind: "provider-exhausted", providers, entries: all as [string, Exhaustion][], since: Math.max(...all.map(([, x]) => x!.since)) };
+    }
+  }
+  if (p.writerWait) {
+    return { kind: "writer-lock", root: p.writerWait.root, ...(p.writerWait.holder !== undefined ? { holder: p.writerWait.holder } : {}), ...(p.writerWait.since !== undefined ? { since: p.writerWait.since } : {}) };
+  }
+  if (p.routerWait) {
+    return { kind: "router", reason: p.routerWait.reason, since: p.routerWait.since };
+  }
+  if (p.maxRunning && p.maxRunning.held >= p.maxRunning.limit) {
+    return { kind: "max-running", held: p.maxRunning.held, limit: p.maxRunning.limit, ...(p.execSince !== undefined ? { since: p.execSince } : {}) };
+  }
+  if (p.maxWipPerOrigin && p.maxWipPerOrigin.held >= p.maxWipPerOrigin.limit) {
+    return { kind: "max-wip-per-origin", held: p.maxWipPerOrigin.held, limit: p.maxWipPerOrigin.limit, ...(p.execSince !== undefined ? { since: p.execSince } : {}) };
+  }
+  if (p.localSlots && p.full) {
+    return { kind: "slot", ...(p.slotLines ? { lines: p.slotLines } : {}), ...(p.execSince !== undefined ? { since: p.execSince } : {}) };
+  }
+  if (p.graceMs !== undefined && p.execSince !== undefined && p.now - p.execSince >= p.graceMs) {
+    return { kind: "slot", ...(p.localSlots && p.slotLines ? { lines: p.slotLines } : {}), since: p.execSince };
+  }
+  return undefined;
+}
+
+/** Why a queued call waits, from what the orchestrator ledger records (precedence shared with events/waiting.ts): the
+ *  orchestrator still recovering; every candidate provider used up and not admitted now (when local slot accounting
+ *  applies and not waiting on a router); the writer lock of its worktree; router wait; maxRunning; every candidate
+ *  provider full. Undefined when none is known: a call is never said to wait for a slot without a full provider
+ *  (memory headroom and an admission in progress look the same from here). Candidates: the provider it waits for to
+ *  resume on, else those of the model or pool it asked for (else the configured default). */
+export function heldForOrigin(held: Iterable<{ pool: string; exec: string }>, origin: string, origins: ReadonlyMap<string, unknown>): number {
+  let n = 0;
+  for (const h of held) {
+    if (h.pool !== "memory") continue;
+    const at = h.exec.indexOf("@");
+    const wid = at < 0 ? h.exec : h.exec.slice(0, at);
+    if (origins.get(wid) === origin) n++;
+  }
+  return n;
+}
+
+export function queueWait(c: CallSnapshot, state: LedgerState, now = Date.now(), starting = orchestratorStarting(state), originCtx?: { origin?: string; origins?: ReadonlyMap<string, unknown> }): QueueWait | undefined {
   if (c.phase !== "queued") return undefined;
   if (starting) return { reason: "starting", detail: "orchestrator starting", since: starting.since };
   // A command call takes no provider slot: only the orchestrator's start and a writer lock hold it back.
-  const settings = state.config?.settings ?? {}, pools = settings.pools ?? {}, wanted = c.command !== undefined ? undefined : c.poolWait?.model ?? c.model ?? settings.defaultModel;
+  const settings = state.config?.settings ?? {}, localSlots = localSlotAccounting(settings), pools = settings.pools ?? {};
+  const wanted = c.command !== undefined ? undefined : c.poolWait?.model ?? c.model ?? settings.defaultModel;
   let candidates: Model[] = [];
   if (wanted && Object.hasOwn(pools, wanted)) { try { candidates = resolveModel(wanted, pools); } catch { /* an invalid pool: unknown */ } }
   else if (wanted) { const m = modelOf(wanted); if (m?.provider) candidates = [m]; }
   const providers = [...new Set(candidates.map(m => m.provider).filter((p): p is string => !!p))];
-  const used = providers.map(p => [p, state.exhausted.get(p)] as const);
-  if (used.length && used.every(([, x]) => x && (now < x.nextTry || x.probe !== undefined)))
-    return { reason: "provider-exhausted", detail: `${providers.join(", ")} usage window${providers.length > 1 ? "s" : ""} used up` };
-  if (c.writerWait) return { reason: "writer-lock", detail: `waiting for the writer lock of ${c.writerWait.root}` };
-  if (!providers.length) return undefined;
-  const { full, lines } = candidateSlots(candidates, state.held.values(), settings.providers);
-  return full ? { reason: "slot", detail: `waiting for a free slot (${lines.join(", ")})` } : undefined;
+  const slots = localSlots && providers.length ? candidateSlots(candidates, state.held.values(), settings.providers) : undefined;
+  const maxRunning = c.command === undefined && settings.maxRunning !== undefined
+    ? { held: heldOn(state.held.values(), "memory"), limit: settings.maxRunning }
+    : undefined;
+  const maxWipPerOrigin = c.command === undefined && settings.maxWipPerOrigin !== undefined && originCtx?.origin && originCtx.origins
+    ? { held: heldForOrigin(state.held.values(), originCtx.origin, originCtx.origins), limit: settings.maxWipPerOrigin }
+    : undefined;
+  const d = queuedWaitDecision({
+    now,
+    localSlots,
+    providers,
+    exhausted: state.exhausted,
+    writerWait: c.writerWait,
+    routerWait: c.routerWait,
+    maxRunning,
+    maxWipPerOrigin,
+    full: slots?.full,
+    slotLines: slots?.lines.join(", "),
+  });
+  if (!d) return undefined;
+  switch (d.kind) {
+    case "provider-exhausted": return { reason: "provider-exhausted", detail: `${d.providers.join(", ")} usage window${d.providers.length > 1 ? "s" : ""} used up` };
+    case "writer-lock": return { reason: "writer-lock", detail: `waiting for the writer lock of ${d.root}` };
+    case "router": return { reason: "slot", detail: `waiting on router (${d.reason})`, since: d.since };
+    case "max-running": return { reason: "slot", detail: `maxRunning (${d.held}/${d.limit})` };
+    case "max-wip-per-origin": return { reason: "slot", detail: `maxWipPerOrigin (${d.held}/${d.limit})` };
+    case "slot": return { reason: "slot", detail: `waiting for a free slot (${d.lines})` };
+  }
 }
 const modelOf = (model: string) => { try { return parseModel(model); } catch { return undefined; } };
 /** The slot lines of a queued call's candidate models, and whether every candidate is full. One line per provider
@@ -1005,14 +1110,16 @@ function queueMark(wf: WorkflowSnapshot, state: LedgerState, mark: string): stri
   return `${mark}:${[...state.exhausted.values()].map(x => x.nextTry > Date.now()).join(",")}:${orchestratorStarting(state)?.since ?? ""}`;
 }
 /** Free slots and why queued calls wait are live ledger state, not repeated workflow journal records. */
-function withLedgerFacts(wf: WorkflowSnapshot, state: LedgerState): WorkflowSnapshot {
+function withLedgerFacts(wf: WorkflowSnapshot, state: LedgerState, origins?: ReadonlyMap<string, unknown>): WorkflowSnapshot {
   if (!wf.calls.some(c => c.poolWait || c.phase === "queued")) return wf;
   const held = new Map<string, number>(), now = Date.now(), starting = orchestratorStarting(state);
   for (const h of state.held.values()) held.set(h.pool, (held.get(h.pool) ?? 0) + 1);
   const heldList = [...state.held.values()];
   const pools = state.config?.settings.pools, limits = state.config?.settings.providers;
+  const origin = wf.origin || (typeof origins?.get(wf.wid) === "string" ? origins.get(wf.wid) as string : undefined);
+  const originCtx = origin && origins ? { origin, origins } : undefined;
   return { ...wf, calls: wf.calls.map(c => {
-    const why = queueWait(c, state, now, starting);
+    const why = queueWait(c, state, now, starting, originCtx);
     if (why) c = { ...c, queuedFor: why };
     const wait = c.poolWait;
     if (!wait) return c;
@@ -1045,7 +1152,7 @@ function snapshotWithLedger(home: string, wid: string, ix: ReaderLedger, mark: s
   const paused = isLive(base) && !!readerHold(ix, wid, ix.created.get(wid)?.origin as string | undefined), hit = decorated.get(base);
   const slotMark = queueMark(base, ix.state, mark);
   if (hit && hit.planned === planned && hit.labels === l && hit.session === s && hit.paused === paused && hit.slotMark === slotMark) return hit.wf;
-  const live = withLedgerFacts(base, ix.state);
+  const live = withLedgerFacts(base, ix.state, ix.origins);
   const planned1 = planned === undefined ? live : { ...live, planned }, labelled1 = labelled(planned1, l, s);
   const wf = paused ? { ...labelled1, paused: true } : labelled1;
   decorated.set(base, { planned, labels: l, session: s, paused, slotMark, wf });

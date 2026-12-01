@@ -26,7 +26,8 @@ import { EVENT_SEQ_SKIP, WAIT_REASONS, type EventDraft, type EventSink, type Wai
 import { emptyLedger, foldLedger, settingsOf, type LedgerState } from "../orchestrator/ledger.ts";
 import type { Exhaustion } from "../orchestrator/providers.ts";
 import type { OrchestratorConfig } from "../orchestrator/contract.ts";
-import { candidateSlots, exhaustedLine, heldIn } from "../orchestrator/snapshot.ts";
+import { candidateSlots, exhaustedLine, heldForOrigin, heldIn, localSlotAccounting, queuedWaitDecision } from "../orchestrator/snapshot.ts";
+import { heldOn } from "../orchestrator/slots.ts";
 import { parseModel, resolveModel, type Model } from "../compat/model.ts";
 import { leaseCalls, leaseState } from "../platform/lease.ts";
 import { requestId } from "../requests.ts";
@@ -54,18 +55,54 @@ export interface WaitInput {
   attention?: readonly { id: string; kind: string; text: string; since: number; exec?: string }[];
   /** The slot lines of the providers a queued call waits for ("probe 1/1"), and whether all of them are full. */
   slot?: string; full?: boolean;
+  /** External router backpressure wait, when the call's current execution is waiting on a router. */
+  routerWait?: { since: number; reason: string };
+  /** Host-wide concurrent agent cap (`maxRunning`), when configured and relevant to a queued agent call. */
+  maxRunning?: { held: number; limit: number };
+  /** Per-origin concurrent agent cap (`maxWipPerOrigin`), when configured and relevant to a queued agent call. */
+  maxWipPerOrigin?: { held: number; limit: number };
+  /** Whether local provider slot & exhaustion accounting applies (default true when omitted). */
+  localSlots?: boolean;
 }
 
 /** Why the call does not move, or undefined when it moves (or is asking or sealed). Pure. */
 export function whyWaiting(c: WaitInput, now: number): Wait | undefined {
   if (c.sealed || c.asking) return undefined;
   const open = c.attention ?? [], exec = c.exec, queued = !!exec && !exec.selected;
+  const localSlots = c.localSlots ?? true;
+  const fence = open.find(a => a.kind === "unknown" && a.id.startsWith("fence:"));
+  if (fence) return { reason: "unconfirmed-stop", detail: fence.text, since: fence.since };
+  if (queued) {
+    const d = queuedWaitDecision({
+      now,
+      localSlots,
+      providers: c.providers,
+      exhausted: c.exhausted,
+      writerWait: c.writerWait,
+      routerWait: c.routerWait,
+      maxRunning: c.maxRunning,
+      maxWipPerOrigin: c.maxWipPerOrigin,
+      full: c.full,
+      slotLines: c.slot,
+      execSince: exec.since,
+      graceMs: SLOT_GRACE_MS,
+    });
+    if (!d) return undefined;
+    switch (d.kind) {
+      case "provider-exhausted": return { reason: "provider-exhausted", detail: d.entries.map(([p, x]) => exhaustedLine(p, x, now)).join("; "), since: d.since };
+      case "writer-lock": return { reason: "writer-lock", detail: `waits for the writer lock of ${d.root}: ${d.holder ?? ""} holds it or is ahead in the queue`, since: d.since ?? exec.since };
+      case "router": return { reason: "slot", detail: `waiting on router (${d.reason})`, since: d.since };
+      case "max-running": return { reason: "slot", detail: `maxRunning (${d.held}/${d.limit})`, since: exec.since };
+      case "max-wip-per-origin": return { reason: "slot", detail: `maxWipPerOrigin (${d.held}/${d.limit})`, since: exec.since };
+      case "slot": return { reason: "slot", detail: `waiting for a slot${d.lines ? `: ${d.lines}` : ""}`, since: exec.since };
+    }
+  }
   const checks: Record<WaitReason, () => Omit<Wait, "reason"> | undefined> = {
-    "unconfirmed-stop": () => { const a = open.find(a => a.kind === "unknown" && a.id.startsWith("fence:")); return a && { detail: a.text, since: a.since }; },
-    "provider-exhausted": () => exhaustedWait(c, now),
-    "writer-lock": () => queued && c.writerWait ? { detail: `waits for the writer lock of ${c.writerWait.root}: ${c.writerWait.holder} holds it or is ahead in the queue`, since: c.writerWait.since } : undefined,
+    "unconfirmed-stop": () => undefined,
+    "provider-exhausted": () => localSlots ? exhaustedWait(c, now) : undefined,
+    "writer-lock": () => undefined,
     lease: () => exec?.selected && c.lease ? { ...c.lease } : undefined,
-    slot: () => queued && (c.full || now - exec!.since >= SLOT_GRACE_MS) ? { detail: `waiting for a slot${c.slot ? `: ${c.slot}` : ""}`, since: exec!.since } : undefined,
+    slot: () => undefined,
     silent: () => { const a = exec?.selected && open.find(a => a.kind === "stall" && (a.exec === undefined || a.exec === exec.id)); return a ? { detail: a.text, since: a.since } : undefined; },
   };
   for (const reason of WAIT_REASONS) { const found = checks[reason](); if (found) return { reason, ...found }; }
@@ -73,15 +110,9 @@ export function whyWaiting(c: WaitInput, now: number): Wait | undefined {
 }
 function exhaustedWait(c: WaitInput, now: number): Omit<Wait, "reason"> | undefined {
   const exec = c.exec, used = c.exhausted, providers = [...new Set(c.providers ?? [])];
-  if (!exec || !used?.size || !providers.length) return undefined;
-  if (exec.selected) {
-    const x = used.get(providers[0]!);
-    return x && x.probe !== exec.id ? { detail: exhaustedLine(providers[0]!, x, now), since: x.since } : undefined;
-  }
-  // Admission skips a used-up provider before its next try and while another call probes it (executor `unavailable`).
-  const all = providers.map(p => [p, used.get(p)] as const);
-  if (!all.every(([, x]) => x && (now < x.nextTry || x.probe !== undefined))) return undefined;
-  return { detail: all.map(([p, x]) => exhaustedLine(p, x!, now)).join("; "), since: Math.max(...all.map(([, x]) => x!.since)) };
+  if (!exec || !exec.selected || !used?.size || !providers.length) return undefined;
+  const x = used.get(providers[0]!);
+  return x && x.probe !== exec.id ? { detail: exhaustedLine(providers[0]!, x, now), since: x.since } : undefined;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -103,9 +134,10 @@ export interface CallFacts {
   /** Since when the current execution waits for its slot: its `exec`, or a later `writer-acquired`. */
   queued?: number;
   writer?: { root: string; holder: string; since: number };
+  routerWait?: { since: number; reason: string };
 }
 export interface WaitFold {
-  wid: string; seen: number; last?: Entry; rev: number;
+  wid: string; seen: number; last?: Entry; rev: number; origin?: string;
   /** The current revision's terminal entry is a workflow-done: only follow-up generations are live. */
   done: boolean;
   calls: Map<string, CallFacts>;
@@ -122,7 +154,7 @@ function ofExec(f: WaitFold, exec: unknown): CallFacts | undefined {
 }
 function applyWait(f: WaitFold, e: Entry): void {
   switch (e.type) {
-    case "wf-created": f.rev = Number(e.revision) || 1; break;
+    case "wf-created": f.rev = Number(e.revision) || 1; if (typeof e.origin === "string" && e.origin) f.origin = e.origin; break;
     case "revised": f.rev = Number(e.revision) || f.rev; f.calls.clear(); f.items.clear(); f.done = false; break;
     case JT.done: f.done = true; break;
     case "resumed": {
@@ -141,7 +173,15 @@ function applyWait(f: WaitFold, e: Entry): void {
       break;
     }
     case "command-intent": { const c = f.calls.get(String(e.call)); if (c?.command) { c.exec = String(e.id); c.queued = e.ts; c.selected = true; c.fenced = false; delete c.writer; } break; }
-    case JT.exec: { const c = f.calls.get(String(e.call)); if (c) { c.exec = String(e.exec); c.queued = e.ts; c.selected = false; c.fenced = false; delete c.answered; } break; }
+    case JT.exec: { const c = f.calls.get(String(e.call)); if (c) { c.exec = String(e.exec); c.queued = e.ts; c.selected = false; c.fenced = false; delete c.answered; delete c.routerWait; } break; }
+    case "slot-wait": {
+      const c = ofExec(f, e.exec);
+      if (c) {
+        if (e.router) c.routerWait = { since: Number(e.since) || e.ts, reason: String(e.reason ?? "backpressure") };
+        else delete c.routerWait;
+      }
+      break;
+    }
     // D6: hibernated again after a bound answer the session had already closed: it waits for a new answer.
     case "hibernated": { const c = f.calls.get(String(e.call)); if (c && c.exec === e.exec) delete c.answered; break; }
     case "answer-bound": {
@@ -153,10 +193,10 @@ function applyWait(f: WaitFold, e: Entry): void {
     case "selected": case "model-used": {
       const c = ofExec(f, e.exec), model = modelName(e.model);
       if (c && model) c.model = model;
-      if (c && e.type === "selected") { c.selected = true; delete c.answered; }
+      if (c && e.type === "selected") { c.selected = true; delete c.answered; delete c.routerWait; }
       break;
     }
-    case JT.fenced: { const c = ofExec(f, e.exec); if (c) c.fenced = true; break; }
+    case JT.fenced: { const c = ofExec(f, e.exec); if (c) { c.fenced = true; delete c.routerWait; } break; }
     case "writer-wait": {
       const c = f.calls.get(String(e.call)); if (!c) break;
       c.writer = { root: String(e.root), holder: holderName(String(e.holder ?? "")), since: c.writer?.since ?? e.ts };
@@ -200,6 +240,8 @@ export interface WaitEnv {
   config?: OrchestratorConfig;
   /** Whether a drain holds the workflow (stop-all, drain, a quit pi): an answered call there waits for resume, not a slot. */
   held?: (wid: string) => boolean;
+  /** Workflow wid -> origin map (for `maxWipPerOrigin` wait attribution). */
+  origins?: ReadonlyMap<string, unknown>;
   /** Per call id: its waiting lease tickets (`leaseWaits`). Read only for running calls (a getter can defer it). */
   readonly leases?: ReadonlyMap<string, { detail: string; since: number }>;
 }
@@ -234,16 +276,27 @@ export function waitInput(f: WaitFold, c: CallFacts, env: WaitEnv, agentModel?: 
     else { const m = modelOf(c.model ?? raw); if (m?.provider) candidates = [m]; }
     providers = [...new Set(candidates.map(m => m.provider).filter((p): p is string => !!p))];
   }
+  const localSlots = localSlotAccounting(settings);
   // Every candidate full: its provider's slots, or (providers.<p>.models) its model's, which the line then names.
-  const slots = live && !selected && providers.length ? candidateSlots(candidates, env.ledger.held.values(), settings.providers) : undefined;
+  const slots = localSlots && live && !selected && providers.length ? candidateSlots(candidates, env.ledger.held.values(), settings.providers) : undefined;
   const full = !!slots?.full, slot = slots?.lines.join(", ");
   const lease = live && selected ? env.leases?.get(c.call) : undefined;
+  const routerWait = live && !selected ? c.routerWait : undefined;
+  const maxRunning = live && !selected && !c.command && settings.maxRunning !== undefined
+    ? { held: heldOn(env.ledger.held.values(), "memory"), limit: settings.maxRunning }
+    : undefined;
+  const origin = f.origin || (typeof env.origins?.get(f.wid) === "string" ? env.origins.get(f.wid) as string : undefined);
+  const maxWipPerOrigin = live && !selected && !c.command && settings.maxWipPerOrigin !== undefined && origin && env.origins
+    ? { held: heldForOrigin(env.ledger.held.values(), origin, env.origins), limit: settings.maxWipPerOrigin }
+    : undefined;
   return {
     asking,
     ...(live ? { exec: { id: c.exec!, since: c.queued ?? 0, selected: !!selected } } : {}),
     ...(providers.length ? { providers } : {}), exhausted: env.ledger.exhausted,
     ...(c.writer ? { writerWait: c.writer } : {}), ...(lease ? { lease } : {}),
     ...(attention.length ? { attention } : {}), ...(slot ? { slot } : {}), ...(full ? { full } : {}),
+    ...(routerWait ? { routerWait } : {}), ...(maxRunning ? { maxRunning } : {}), ...(maxWipPerOrigin ? { maxWipPerOrigin } : {}),
+    ...(!localSlots ? { localSlots: false } : {}),
   };
 }
 /** The live calls of a folded workflow: every unsealed call of a running one, else its open follow-up generations. */
@@ -365,9 +418,9 @@ export function waitCollector(src: WaitSources): (now?: number) => WaitsCollecte
   const ledger = emptyLedger();
   // Run requests not yet created (rid → labels) and the request id and labels of each workflow: bounded by the
   // workflows not pruned, plus requests awaiting their decision.
-  const runs = { seen: 0, last: undefined as Entry | undefined, pending: new Map<string, Record<string, string> | undefined>(), meta: new Map<string, { request?: string; labels?: Record<string, string> }>() };
+  const runs = { seen: 0, last: undefined as Entry | undefined, pending: new Map<string, Record<string, string> | undefined>(), meta: new Map<string, { request?: string; labels?: Record<string, string> }>(), origins: new Map<string, string>() };
   const foldRuns = (entries: readonly Entry[]) => {
-    if (runs.seen && (runs.seen > entries.length || entries[runs.seen - 1] !== runs.last)) { runs.seen = 0; runs.pending.clear(); runs.meta.clear(); }
+    if (runs.seen && (runs.seen > entries.length || entries[runs.seen - 1] !== runs.last)) { runs.seen = 0; runs.pending.clear(); runs.meta.clear(); runs.origins.clear(); }
     for (; runs.seen < entries.length; runs.seen++) {
       const e = entries[runs.seen]!;
       if (e.type === "request") {
@@ -376,10 +429,11 @@ export function waitCollector(src: WaitSources): (now?: number) => WaitsCollecte
       } else if (e.type === JT.created) {
         const rid = String(e.rid), id = requestId(rid), labels = runs.pending.get(rid);
         if (!runs.meta.has(String(e.wid))) runs.meta.set(String(e.wid), { ...(id ? { request: id } : {}), ...(labels ? { labels } : {}) });
+        if (typeof e.origin === "string" && e.origin) runs.origins.set(String(e.wid), e.origin);
         runs.pending.delete(rid);
       } else if (e.type === JT.rejected) runs.pending.delete(String(e.rid));
       else if (e.type === JT.withdrawn) for (const rid of Array.isArray(e.rids) ? e.rids : []) runs.pending.delete(String(rid));
-      else if (e.type === "pruned") runs.meta.delete(String(e.wid));
+      else if (e.type === "pruned") { runs.meta.delete(String(e.wid)); runs.origins.delete(String(e.wid)); }
     }
     runs.last = entries[runs.seen - 1];
   };
@@ -387,7 +441,7 @@ export function waitCollector(src: WaitSources): (now?: number) => WaitsCollecte
     const orch = src.orch.entries();
     foldLedger(ledger, orch); foldRuns(orch);
     let leases: ReadonlyMap<string, { detail: string; since: number }> | undefined;
-    const env: WaitEnv = { now, ledger, held: heldIn(orch), ...(src.config ? { config: src.config } : {}), get leases() { return leases ??= leaseWaits((src.leases ?? (() => leaseState(src.home)))(), now); } };
+    const env: WaitEnv = { now, ledger, held: heldIn(orch), origins: runs.origins, ...(src.config ? { config: src.config } : {}), get leases() { return leases ??= leaseWaits((src.leases ?? (() => leaseState(src.home)))(), now); } };
     const current = new Map<string, Wait>(), meta = new Map<string, WaitMeta>(), present = new Set<string>();
     for (const wf of src.workflows()) {
       present.add(wf.wid);

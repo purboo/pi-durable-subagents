@@ -359,6 +359,8 @@ export interface CallSpec {
   rerun?: boolean;
   /** "provider/id[:thinking]" or a pool name. */
   model?: string;
+  /** Models/providers/families excluded from selection (exact "provider/id[:thinking]", bare "provider" or "id", or "family:<token>"). */
+  excludeModels?: string[];
   cwd?: string;
   /** Active-time budget (P18). */
   timeoutMs?: number;

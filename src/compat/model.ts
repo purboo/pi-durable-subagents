@@ -11,6 +11,61 @@ export const plainModel = (m: Model): Model => ({ ...(m.provider !== undefined ?
 export const sameModel = (a: Pick<Model, "provider" | "id"> | undefined, b: Pick<Model, "provider" | "id"> | undefined): boolean =>
   !!a && !!b && a.provider?.toLowerCase() === b.provider?.toLowerCase() && a.id.toLowerCase() === b.id.toLowerCase();
 
+/** Whether `actual` satisfies a pinned target `expected`: provider and id must match (case-insensitive),
+ *  and when `expected.thinking` is specified, `actual.thinking` must match it too. */
+export function matchesPinnedModel(actual: Model | undefined, expected: Model | undefined): boolean {
+  if (!sameModel(actual, expected)) return false;
+  if (expected!.thinking !== undefined) return actual!.thinking?.toLowerCase() === expected!.thinking.toLowerCase();
+  return true;
+}
+
+/** Whether `model` is excluded by any pattern in `excludeModels`. Supports:
+ *  - `"family:<token>"` matching a case-insensitive substring in bare model id
+ *  - exact `"provider/bareId:thinking"` or `"provider/bareId"` (case-insensitive; `bareId` may contain `/`)
+ *  - exact `"bareId:thinking"` or `"bareId"` (any provider, even when `bareId` contains `/`)
+ *  - bare `"provider"` (or `"provider:thinking"`). */
+export function modelExcluded(model: Model, excludeModels: readonly string[] | undefined): boolean {
+  if (!excludeModels?.length) return false;
+  let prov = model.provider?.toLowerCase();
+  let bareId = model.id.toLowerCase();
+  // Split on the FIRST `/` when provider was not already separated, preserving any `/` inside bareId.
+  if (prov === undefined) {
+    const slash = bareId.indexOf("/");
+    if (slash > 0 && slash < bareId.length - 1) {
+      prov = bareId.slice(0, slash);
+      bareId = bareId.slice(slash + 1);
+    }
+  }
+  const thinking = model.thinking?.toLowerCase();
+  const full = prov ? `${prov}/${bareId}` : bareId;
+  for (const raw of excludeModels) {
+    const pat = raw.trim().toLowerCase();
+    if (!pat) continue;
+    if (pat.startsWith("family:")) {
+      const token = pat.slice("family:".length).trim();
+      if (token && bareId.includes(token)) return true;
+      continue;
+    }
+    let patBase = pat;
+    let patThinking: string | undefined;
+    const colon = patBase.lastIndexOf(":");
+    if (colon >= 0) {
+      const suffix = patBase.slice(colon + 1);
+      if ((thinkingLevels as readonly string[]).includes(suffix)) {
+        patThinking = suffix;
+        patBase = patBase.slice(0, colon);
+      }
+    }
+    if (!patBase) continue;
+    const thinkingMatches = patThinking === undefined || thinking === patThinking;
+    if (!thinkingMatches) continue;
+    if (prov && patBase === full) return true;
+    if (bareId && patBase === bareId) return true;
+    if (prov && !patBase.includes("/") && patBase === prov) return true;
+  }
+  return false;
+}
+
 /** Resolve CLI spelling within the selected provider, using pi's alias-before-dated ordering. */
 export function catalogModel<T extends { provider: string; id: string; name?: string }>(selected: Model, catalog: readonly T[]): T | undefined {
   const models = catalog.filter(m => m.provider.toLowerCase() === selected.provider?.toLowerCase());

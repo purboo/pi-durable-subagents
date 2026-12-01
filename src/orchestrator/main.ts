@@ -100,6 +100,8 @@ export async function main(options: MainOptions = {}): Promise<{ restart?: true 
 // Started through a symlinked path (macOS /var is /private/var; a linked install), argv names the link while
 // import.meta.url is the real file: compare real paths, as the CLI does.
 if (process.argv[1] && realpathSync(resolve(process.argv[1])) === fileURLToPath(import.meta.url)) {
+  // Rename Linux /proc/self/comm away from Node 24's "MainThread" so earlyoom --prefer MainThread does not target the orchestrator.
+  process.title = 'dsa-orch';
   const controller = new AbortController();
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(signal, () => controller.abort(signal));
   main({ signal: controller.signal }).then(async ({ restart }) => {

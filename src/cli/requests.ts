@@ -148,7 +148,9 @@ function describeWorkflow(home: string, wid: string, entries: readonly Entry[], 
   const admitted = id ? run : undefined;
   const lstate = leaseState(home), slots = slotsView(home, now), leases = leaseCalls(lstate, now);
   // The same fold and decision the orchestrator's collector uses, from the disk snapshots.
-  const waits = waitsOf(foldWaits(wid, journal), { now, ledger: foldLedger(emptyLedger(), entries), held: heldIn(entries), leases: leaseWaits(lstate, now) }, pinnedAgentModel(home, wid, wf.rev));
+  const origins = new Map<string, string>();
+  for (const e of entries) if (e.type === JT.created && typeof e.origin === "string" && e.origin) origins.set(String(e.wid), e.origin);
+  const waits = waitsOf(foldWaits(wid, journal), { now, ledger: foldLedger(emptyLedger(), entries), held: heldIn(entries), origins, leases: leaseWaits(lstate, now) }, pinnedAgentModel(home, wid, wf.rev));
   const line = (lines: string[] | undefined, model?: string) => { const provider = model?.split("/")[0]; return provider ? lines?.find(l => l.startsWith(`${provider} `)) : undefined; };
   const latest = [...new Map(wf.calls.map(c => [c.key, c] as const)).values()];
   const calls = latest.map((c): DescribedCall => {

@@ -1,6 +1,6 @@
 import { schemaProblems } from "../agent/child/schema.ts";
 
-const fields = new Set(["agent", "task", "model", "cwd", "timeoutMs", "output", "schema", "gate", "isolation", "context", "budget", "once", "tools", "skills", "key", "writer", "command", "env", "rerun", "limits"]);
+const fields = new Set(["agent", "task", "model", "excludeModels", "cwd", "timeoutMs", "output", "schema", "gate", "isolation", "context", "budget", "once", "tools", "skills", "key", "writer", "command", "env", "rerun", "limits"]);
 /** Fields a command call takes; every other known field belongs to agent calls. */
 export const COMMAND_FIELDS = ["command", "cwd", "timeoutMs", "env", "rerun", "writer", "key", "limits"] as const;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -64,6 +64,7 @@ export function validateCallSpec(spec: unknown, options: { fanout?: boolean } = 
   if (has("once") && typeof s.once !== "boolean") errors.push(`once must be a boolean${got(s.once)}`);
   if (has("writer") && typeof s.writer !== "boolean") errors.push(`writer must be a boolean${got(s.writer)}`);
   for (const k of ["tools", "skills"]) if (has(k) && (!Array.isArray(s[k]) || !(s[k] as unknown[]).every(v => typeof v === "string"))) errors.push(`${k} must be an array of strings${got(s[k])}`);
+  if (has("excludeModels") && (!Array.isArray(s.excludeModels) || !(s.excludeModels as unknown[]).every(v => text(v)))) errors.push(`excludeModels must be an array of non-empty strings${got(s.excludeModels)}`);
   if (options.fanout && has("key") && !text(s.key)) errors.push("key must be a non-empty string");
   return errors;
 }

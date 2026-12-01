@@ -2,7 +2,7 @@
 // package, which the CLI (sharing tool.ts) must not import: it runs from the package directory.
 import { Type } from "@earendil-works/pi-ai";
 
-const stepsDoc = "Call specs {agent, task, model?, cwd?, timeoutMs?, output?, schema?, gate?, isolation?, context?, budget?, limits?, once?, tools?, skills?, writer?, key?} " +
+const stepsDoc = "Call specs {agent, task, model?, excludeModels?, cwd?, timeoutMs?, output?, schema?, gate?, isolation?, context?, budget?, limits?, once?, tools?, skills?, writer?, key?} " +
   "or command specs {command, cwd?, timeoutMs?, limits?, env?, rerun?, writer?, key?}; " +
   "each call is addressed as '<wid>/<key>', where key is the step's own unique key or else 'tasks:<i>' / 'chain:<i>'.";
 
@@ -12,6 +12,7 @@ export const parameters = Type.Object({
   tasks: Type.Optional(Type.Array(Type.Any(), { description: `Parallel calls. ${stepsDoc}` })),
   chain: Type.Optional(Type.Array(Type.Any(), { description: `Sequential calls ({previous} = previous output). ${stepsDoc}` })),
   agent: Type.Optional(Type.String()), task: Type.Optional(Type.String()), model: Type.Optional(Type.String()),
+  excludeModels: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Models, providers, or families (family:<token>) excluded from selection for this call (or default for tasks/chain steps)." })),
   command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: "A command call instead of agent+task: an argv array runs a program (PATH lookup, no shell: a builtin is not a builtin), a string runs through /bin/sh -c. No model or slot; it survives restarts. Result data {exitCode, signal, durationMs}, output = the last 16 KiB of stdout+stderr." })),
   env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Command calls: variables added to the environment (DSA_* reserved)." })),
   rerun: Type.Optional(Type.Boolean({ description: "Command calls: start the command once more when it vanished without an exit record (machine restart) instead of sealing unknown; for idempotent commands." })),
