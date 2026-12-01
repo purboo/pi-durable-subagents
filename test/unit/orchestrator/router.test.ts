@@ -930,6 +930,7 @@ test("P0-2: explicit wait (decision/action/waitMs/429) never falls back via onEr
 });
 
 test("P0-2: per-call routerRetryNotBefore is not bypassed by ordinary wake() from other calls finishing", async t => {
+  const waitMs = process.platform === "win32" ? 2500 : 500;
   const callATimes: number[] = [];
   const srv = await startHttpServer(t, (_req, body, res) => {
     const req = JSON.parse(body) as RouterRequest;
@@ -937,7 +938,7 @@ test("P0-2: per-call routerRetryNotBefore is not bypassed by ordinary wake() fro
     if (req.callId.includes("/a@")) {
       callATimes.push(Date.now());
       if (callATimes.length === 1) {
-        res.end(JSON.stringify({ decision: "wait", waitMs: 400, reason: "cool down" }));
+        res.end(JSON.stringify({ decision: "wait", waitMs, reason: "cool down" }));
         return;
       }
       res.end(JSON.stringify({ decision: "proceed", model: "p/a" }));
@@ -951,18 +952,16 @@ test("P0-2: per-call routerRetryNotBefore is not bypassed by ordinary wake() fro
   const runA = f.executor.run(w.ticket("a"));
   await until(() => callATimes.length === 1);
 
-  // Trigger multiple ordinary wakes while A is inside its 400ms routerRetryNotBefore window.
-  for (let i = 0; i < 3; i++) {
-    const rb = await f.executor.run(w.ticket(`b${i}`));
-    assert.equal(rb.status, "ok");
-    await delay(20);
-  }
+  // Trigger multiple ordinary wakes while A is inside its routerRetryNotBefore window.
+  const others = await Promise.all([0, 1, 2].map(i => f.executor.run(w.ticket(`b${i}`))));
+  for (const rb of others) assert.equal(rb.status, "ok");
   assert.equal(callATimes.length, 1, "ordinary wake() from other calls finishing must not re-query router before routerRetryNotBefore");
 
   const resA = await runA;
   assert.equal(resA.status, "ok");
   assert.equal(callATimes.length, 2);
-  assert.ok(callATimes[1]! - callATimes[0]! >= 350, `expected >= 350ms backoff, got ${callATimes[1]! - callATimes[0]!}ms`);
+  const minBackoff = waitMs - 100;
+  assert.ok(callATimes[1]! - callATimes[0]! >= minBackoff, `expected >= ${minBackoff}ms backoff, got ${callATimes[1]! - callATimes[0]!}ms`);
 });
 
 test("P0-3: pinned thinking guard, bare IDs containing '/', and effective model+thinking excludeModels", async t => {
