@@ -124,8 +124,8 @@ requested switch not used yet shows as `switching`, a refused one as
 (`next-request`, `next-execution` or `next-generation`).
 A provider's refusal of the content (terms of service, usage policy) fails the
 call at once with that error instead of retrying it.
-With `tasks` or `chain`, top-level `agent`, `model`, `timeoutMs`, `budget`,
-`isolation`, `context`, `tools`, `skills`, `once` and `writer` apply to every
+With `tasks` or `chain`, top-level `agent`, `model`, `excludeModels`, `timeoutMs`, `budget`,
+`limits`, `isolation`, `context`, `tools`, `skills`, `once` and `writer` apply to every
 step that does not set its own, e.g.
 `{ tasks: [{ task: "…" }, { task: "…" }], agent: "reviewer" }`. A command
 step takes only `timeoutMs` and `writer` of them, plus `env` and `rerun`,
@@ -403,7 +403,7 @@ single file: it cannot `import` or `require` other modules.
 
 `spec` fields:
 
-- `agent`, `task`, `model` (`provider/id[:thinking]` or a pool name), `cwd`;
+- `agent`, `task`, `model` (`provider/id[:thinking]` or a pool name), `excludeModels`, `cwd`;
 - `timeoutMs` (active time), `output` (a relative path becomes an artifact);
 - `schema` (a structured `report`);
 - `gate` (a command, or `{command, output: "json", schema, timeoutMs}`);
@@ -1283,12 +1283,74 @@ State lives in `~/.pi/durable-subagents`; set `DSA_HOME` to move it.
     }
   },
   "memory": { "reserveMb": 2048, "perChildMb": 300 },
+  "maxRunning": 12,
+  "maxWipPerOrigin": 6,
+  "defaultUsageBudget": { "costUsd": 10 },
+  "freezePaths": [],
   "limits": { "memoryMb": 4096, "maxProcesses": 64, "cpuPercent": 400, "graceMs": 5000, "strict": false },
+  "router": {
+    "url": "http://127.0.0.1:7890/v1/route",
+    "outcomeUrl": "http://127.0.0.1:7890/v1/outcome",
+    "allowEnv": ["MY_GATEWAY_*"],
+    "timeoutMs": 2000,
+    "onError": "wait",
+    "holdProviderSlots": false
+  },
   "writerLock": "queue",
   "askRequireDecision": false,
   "exactCapture": true
 }
 ```
+
+- **Host-wide concurrency cap (`maxRunning`):** optional positive integer
+  limiting concurrently running agent processes independently of provider HTTP
+  slots. Command calls do not count toward `maxRunning`. When reached, queued
+  agent calls wait and `status` reports `maxRunning (<held>/<limit>)`.
+- **Per-origin concurrency cap (`maxWipPerOrigin`):** optional positive integer
+  limiting concurrently running agent calls per parent session origin. Queued
+  calls wait politely and `status` reports `maxWipPerOrigin (<held>/<limit>)`.
+  Command calls are exempt.
+- **Default workflow usage budget (`defaultUsageBudget`):** optional
+  `{ costUsd?, tokens? }` fallback applied to any workflow that does not set
+  its own `usageBudget`. Live-reloaded (including for already-queued calls).
+- **Frozen write paths (`freezePaths`):** optional array of directory path
+  prefixes where writer calls (including isolated worktree targets) are refused
+  before launch with `frozen-path:<prefix>` (symlinks resolved canonically;
+  read-only and command calls remain allowed).
+- **Per-call model exclusions (`excludeModels`):** optional array of non-empty
+  strings on any agent call (or as a top-level `tasks`/`chain` default).
+  Matches exact `"provider/id"` or `"provider/id:thinking"` (case-insensitive),
+  bare `"provider"` or `"id"`, or `"family:<token>"` (case-insensitive
+  substring in `model.id`). Excluded candidates are never selected locally (if
+  none remain, the call fails with `model-unavailable: all candidate models
+  excluded by excludeModels`) and are forwarded to an external `router`.
+- **External stateless router (`router`):** optional adapter delegating model
+  routing and backpressure outside the orchestrator (live-reloaded). Set
+  exactly one of `url` (HTTP POST) or `command` (`[cmd, ...args]`, JSON on
+  stdin → JSON on stdout), plus optional `outcomeUrl` (fire-and-forget
+  structured outcome feedback — sends only `outcome` and safe enum `reasonCode`,
+  never raw error or assistant text), `headers`, `tokenEnv` (Bearer token from
+  env), `outcomeTokenEnv` (optional Bearer token env for `outcomeUrl`, falling
+  back to `tokenEnv`), `timeoutMs` (integer `1..2147483647`, default `2000`),
+  `onError` (`"wait"` default, `"local"` fallback to local pools on transport
+  or adapter errors only, or `"fail"`), and `holdProviderSlots` (default
+  `false`: dsa enforces `maxRunning`, `memory` and `writerLock` while the
+  router/proxy owns provider HTTP concurrency). Requests send `{ v: 1, callId,
+  sessionId, target, role, currentModel, pinned, contextTokens, excludeModels,
+  reason, metadata }`. Responses accept either `action` or `decision`
+  (`"proceed"`, `"wait"`, `"refuse"`), shorthand `{ model }` or `{ waitMs }`,
+  HTTP `429` backpressure (honored via `Retry-After` / `waitMs`, never turned
+  into local fallback by `onError: "local"`), or HTTP `409` refusal.
+  Client-side guards reject any returned model violating `excludeModels`
+  (checked against the final effective model and thinking level) or mutating a
+  `pinned: true` model (including its thinking level when pinned), and pass
+  through only allowlisted `env` keys (built-in `PI_ROUTER_*`, `OPENAI_BASE_URL`,
+  `ANTHROPIC_BASE_URL`, plus any extra exact names or `<PREFIX>_*` patterns
+  configured in `router.allowEnv`; `DSA_*` and critical runtime/loader
+  variables such as `PATH`, `NODE_OPTIONS`, `LD_*`, `DYLD_*` are
+  unconditionally rejected).
+  When `router`, `maxRunning`, `maxWipPerOrigin`, `defaultUsageBudget`,
+  `freezePaths`, and `excludeModels` are omitted, behavior is unchanged.
 
 - **Per-subagent resource limits (`limits`):** caps each call's entire process
   tree (the subagent plus every tool/build/test child it spawns). Set global

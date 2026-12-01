@@ -2,14 +2,14 @@ import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { statHandleIdentity, type FileId } from "../../kernel/fsx.ts";
 import { ASK_CUT, CT } from "../../types.ts";
-import type { Model } from "../../compat/model.ts";
+import { thinkingLevels, type Model, type Thinking } from "../../compat/model.ts";
 
 interface Block { type?: string; text?: string; id?: string; name?: string }
 export interface RawUsage { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number; cost?: { total?: number } }
 interface Message { role?: string; content?: string | Block[]; stopReason?: string; errorMessage?: string; toolCallId?: string; toolName?: string; isError?: boolean; details?: Record<string, unknown>; usage?: RawUsage }
 export interface SessionEntry {
   type: string; id?: string; customType?: string; data?: Record<string, unknown>; message?: Message;
-  provider?: string; modelId?: string; details?: Record<string, unknown>; kind?: string; usage?: RawUsage; timestamp?: string | number;
+  provider?: string; modelId?: string; thinkingLevel?: string; details?: Record<string, unknown>; kind?: string; usage?: RawUsage; timestamp?: string | number;
 }
 export interface SessionState { entries: SessionEntry[]; corrupt: readonly number[] }
 // A child session is append-only while observed (pi appends whole lines), so a cached state is extended by parsing only
@@ -154,4 +154,18 @@ export function sessionModel(entries: SessionEntry[]): Model | undefined {
   if (last.type === "model_change") return { provider: last.provider!, id: last.modelId! };
   const m = last.message as { provider: string; model: string };
   return { provider: m.provider, id: m.model };
+}
+
+/** Restore the latest thinking level recorded in the session (`thinking_level_change` or child `CT.model` switch). */
+export function sessionThinking(entries: readonly SessionEntry[]): Thinking | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    if (e.type === "thinking_level_change" && typeof e.thinkingLevel === "string" && (thinkingLevels as readonly string[]).includes(e.thinkingLevel)) {
+      return e.thinkingLevel as Thinking;
+    }
+    if (e.type === "custom" && e.customType === CT.model && typeof e.data?.thinking === "string" && (thinkingLevels as readonly string[]).includes(e.data.thinking)) {
+      return e.data.thinking as Thinking;
+    }
+  }
+  return undefined;
 }

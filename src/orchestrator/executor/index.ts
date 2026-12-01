@@ -31,7 +31,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CT, JT, askFields, attentionEntries, isCommandCall, isEntry, type CallResult, type Containment, type Entry, type JournalHandle, type ModelBody, type ProcInfo, type Request, type SendBody, type Spawned, type WithdrawBody } from "../../types.ts";
 import { binDir, callDir, callInbox, callSession, journalPath, outboxRoot } from "../../paths.ts";
@@ -42,9 +42,10 @@ import { contentHash, fileId, forwardRid } from "../../kernel/ids.ts";
 import { execTarget } from "../../platform/launch.ts";
 import { capacity, seal } from "../../kernel/guards.ts";
 import { buildPiArgs, DEFAULT_TOOLS } from "../../compat/pi-args.ts";
-import { parseModel, plainModel, resolveModel, sameModel, type Model } from "../../compat/model.ts";
+import { modelExcluded, parseModel, plainModel, resolveModel, sameModel, thinkingLevels, type Model, type Thinking } from "../../compat/model.ts";
 import { buildCallResult } from "../../compat/result.ts";
-import type { CallEffects, CallTicket, Executor, Ledgers } from "../contract.ts";
+import type { CallEffects, CallTicket, Executor, Ledgers, RouterConfig } from "../contract.ts";
+import { queryRouter, reportRouterOutcome, type RouterDecision, type RouterQueryOptions, type RouterRequest } from "../router.ts";
 import createEffects from "./effects/index.ts";
 import { continueSession } from "./generation.ts";
 import { fenceAgent } from "./ended.ts";
@@ -53,8 +54,8 @@ import { SessionFold, answerKey, digestOpenQuestion, supersededBy } from "./dige
 import { exhaustedPatterns } from "../providers.ts";
 import { exactDecision, modelConfigured, readPinnedCapture, type ExactReason } from "../exact.ts";
 import { emptyLedger, foldLedger, holdings as holdingsOf, settingsOf } from "../ledger.ts";
-import { modelLimit, modelPool, slotsFull } from "../slots.ts";
-import { evidence, fatalProviderError, quotaExhausted, refusedByProvider, forgetSession, readSessionState, receiptId, sessionModel, type SessionEntry } from "./session.ts";
+import { heldOn, modelLimit, modelPool, slotsFull } from "../slots.ts";
+import { evidence, fatalProviderError, quotaExhausted, refusedByProvider, forgetSession, readSessionState, receiptId, sessionModel, sessionThinking, type SessionEntry } from "./session.ts";
 import { activeTotal } from "./time.ts";
 import { callEntries, entriesOf, forwardsTo, trackedState, usageIds } from "./indexes.ts";
 import { RECOVERED, RECOVERY_VERSION, completeCalls } from "./recovered.ts";
@@ -63,6 +64,8 @@ import { availableMemory } from "./memory.ts";
 import { reached, sessionUsage, totalUsage, type Usage } from "./usage.ts";
 import { indexSweep, seededSweep, recordFenceFailure, resolveFenceAttention, serialContainment, skipLostCandidate, sweepExecutions } from "./sweep.ts";
 import { gateRetired } from "./effects/gate.ts";
+import { worktreePath } from "./effects/prepare.ts";
+import { checkKey, keyDir } from "./effects/worktree-path.ts";
 import { WorktreeIndex, isWorktreeConflict, worktreeCalls, worktreeLabel, worktreePair, worktreeRoots, type WorktreeWrite } from "./worktree.ts";
 import { failedModel, modelFailures, MODEL_RETRY_MS, parentPinned, spillCandidates } from "./pool.ts";
 import { PENDING_NOTE, UNDELIVERED_FOLLOW_UP } from "../notes.ts";
@@ -72,13 +75,15 @@ import { IS_WINDOWS, sameCreation, scannedCommand } from "../../platform/windows
 import { commandLine } from "../../platform/cmdline.ts";
 import { checkLinuxScopeOom, kernelLimitsSatisfied, mergeLimits, probeKernelLimits, wrapLinuxScope } from "../../platform/limits.ts";
 import { readJobLimitExceeded } from "../../platform/job.ts";
-import { heldIn } from "../snapshot.ts";
+import { heldIn, ledgerIndex } from "../snapshot.ts";
 import { COMMAND_INTENT, COMMAND_RESOURCE_LIMIT, COMMAND_SPAWN_FAILED, COMMAND_STARTED, COMMAND_TIMEOUT, COMMAND_WITHDRAWN, commandDirName, commandEnvironment, commandId, retiredCommandAttempts } from "./command.ts";
 import { formatResourceViolation, ResourceMonitor, type TopProcess } from "./resources.ts";
 
 type Envelope = Pick<Request, "to" | "kind" | "body" | "cond">;
-type Active = { ticket: CallTicket; controller: AbortController; promise: Promise<CallResult>; wake: () => void; stopped: boolean; retired?: boolean; suspended?: boolean; commandStarting?: boolean;
+type Active = { ticket: CallTicket; controller: AbortController; promise: Promise<CallResult>; wake: () => void; stopped: boolean; retired?: boolean; suspended?: boolean; commandStarting?: boolean; refused?: boolean;
   parking?: string; onPark: Set<() => void>; refusedAt?: number;
+  /** Abort an in-flight external router query when config or call model pin changes. */
+  abortRouter?: () => void;
   /** Restart: set while its execution's child runs (from the launch gate to the fence) or its gates run before the seal. */
   live?: { exec: string; since: number; phase: "child" | "gate" } };
 const MEM_RECORD_MS = 30000;
@@ -137,6 +142,47 @@ export function requestedModel(journal: JournalHandle, call: string, followUp?: 
   }
   return wanted;
 }
+/** Resolve symlinks safely, walking up to the nearest existing ancestor if `target` does not exist yet. */
+async function resolveCanonicalPath(target: string): Promise<string> {
+  const abs = resolve(target);
+  try { return await realpath(abs); }
+  catch (error) {
+    if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return abs;
+    const tail: string[] = [];
+    let cur = abs;
+    for (;;) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
+      cur = parent;
+      try { return join(await realpath(cur), ...tail); }
+      catch (err) {
+        if (!["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "")) return abs;
+      }
+    }
+  }
+}
+
+/** Whether a non-command call can write files (matches writerLock semantics: writer !== false and edit/write tools). */
+export function isWriterCall(t: Pick<CallTicket, "spec" | "agent">): boolean {
+  const tools = t.spec.tools ?? t.agent.tools;
+  return t.spec.writer ?? (!tools || tools.some(n => n === "edit" || n === "write"));
+}
+
+/** Return the normalized configured frozen prefix that contains `cwd`, or undefined if none matches. */
+export async function matchedFreezePath(cwd: string, freezePaths: readonly string[] | undefined): Promise<string | undefined> {
+  if (!freezePaths?.length) return undefined;
+  const realCwd = await resolveCanonicalPath(cwd);
+  for (const raw of freezePaths) {
+    const realPrefix = await resolveCanonicalPath(raw);
+    const rel = relative(realPrefix, realCwd);
+    if (rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !isAbsolute(rel))) {
+      return resolve(raw);
+    }
+  }
+  return undefined;
+}
+
 const callWid = (call: string) => /^(.*)@\d+\/.*@\d+$/.exec(call)?.[1];
 function address(call: string) {
   const match = /^(.*)@(\d+)\/(.*)@(\d+)$/.exec(call);
@@ -158,6 +204,61 @@ class PoolUnresolved extends Error {
     this.name = "PoolUnresolved";
   }
 }
+/** A clean model-unavailable refusal (excluded candidates, router refusal, or pinned model mutation). */
+class ModelUnavailable extends Error {
+  constructor(message: string) {
+    super(message.startsWith("model-unavailable:") ? message : `model-unavailable: ${message}`);
+    this.name = "ModelUnavailable";
+  }
+}
+function formatModel(m: Model): string {
+  const base = m.provider ? `${m.provider}/${m.id}` : m.id;
+  return m.thinking ? `${base}:${m.thinking}` : base;
+}
+function validThinking(v: unknown): Thinking | undefined {
+  return typeof v === "string" && (thinkingLevels as readonly string[]).includes(v) ? v as Thinking : undefined;
+}
+function agentThinkingOf(t: CallTicket): Thinking | undefined {
+  return validThinking(t.agent.thinking);
+}
+function withThinking(m: Model, fallback: Thinking | undefined): Model {
+  return m.thinking || !fallback ? m : { ...m, thinking: fallback };
+}
+function lastSelectedThinking(journal: JournalHandle, call: string, recorded: Model): Thinking | undefined {
+  const execs = new Set(entriesFor(journal, call).filter(e => e.type === JT.exec).map(e => String(e.exec)));
+  const entry = journal.entries().findLast(e => e.type === "selected" && execs.has(String(e.exec)) && sameModel(e.model as Model | undefined, recorded));
+  return validThinking((entry?.model as Model | undefined)?.thinking);
+}
+function routerConfigKey(cfg: RouterConfig | undefined): string {
+  return cfg ? contentHash(cfg) : "";
+}
+function callPinStateKey(t: CallTicket): string {
+  const wanted = requestedModel(t.journal, t.callId, t.model);
+  const pinned = parentPinned(t);
+  const all = t.journal.entries();
+  let lastSeq = 0, count = 0;
+  for (const e of all) {
+    if (e.type === "forward" && e.dest === t.callId) {
+      const k = (e.envelope as Envelope | undefined)?.kind;
+      if (k === "model" || k === "withdraw") { count++; lastSeq = e.seq; }
+    } else if (e.type === "forward-delivered" && e.call === t.callId) {
+      lastSeq = Math.max(lastSeq, e.seq);
+    }
+  }
+  return JSON.stringify([wanted ? formatModel(wanted) : "", pinned, count, lastSeq, t.model ?? ""]);
+}
+function latestContextTokens(entries: readonly SessionEntry[]): number {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    const u = e.message?.role === "assistant" ? e.message.usage : e.type === "usage" ? e.usage : undefined;
+    if (!u) continue;
+    const sum = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+    if (sum > 0) return sum;
+    if (typeof u.totalTokens === "number" && u.totalTokens > 0) return u.totalTokens;
+  }
+  return 0;
+}
+const isRateLimitedError = (text: string) => /\b429\b|rate.?limit|too many requests|request limit|per (second|minute)|\b[RT]PM\b/i.test(text);
 /** P2, P9, P22: Construct the journal-owned execution authority under the engine's OS lock. */
 /** Restart feedback: a resumed child believed the test loop it had started was still running and slept on it. Its
  *  previous execution was stopped (fenced), and with it every process its tools started, background ones included. */
@@ -450,8 +551,9 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
       await workflowReached(t);
     });
   }
+  const effectiveWorkflowBudget = (t: CallTicket) => t.workflowBudget ?? settings().defaultUsageBudget;
   async function workflowReached(t: CallTicket) {
-    const hit = reached(totalUsage(entriesOf(t.journal, "usage")), t.workflowBudget), id = `budget:${t.wid}`;
+    const hit = reached(totalUsage(entriesOf(t.journal, "usage")), effectiveWorkflowBudget(t)), id = `budget:${t.wid}`;
     if (hit && !entriesOf(t.journal, JT.attention).some(e => isEntry(e, JT.attention) && e.item.id === id))
       await t.journal.append(JT.attention, { item: { id, rev: 1, kind: "budget", text: "Workflow budget reached", wid: t.wid } });
     return hit;
@@ -516,8 +618,8 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
   }
   async function finish(journal: JournalHandle, call: string, exec: string, result: CallResult) {
     const a = active.get(call);
-    // A refused call (CallTicket.refusal) runs none of the pre-seal effects (gate, output publication): it did no work.
-    if (a && a.ticket.refusal === undefined && !sealed(journal, call) && !["stopped", "timeout", "budget"].includes(result.status)) {
+    // A refused call (CallTicket.refusal or freezePaths refusal) runs none of the pre-seal effects (gate, output publication): it did no work.
+    if (a && a.ticket.refusal === undefined && !a.refused && !sealed(journal, call) && !["stopped", "timeout", "budget"].includes(result.status)) {
       const started = Date.now(), prior = activeTotal(journal.entries(), call);
       const check = async () => {
         if (stopped(a)) a.controller.abort();
@@ -551,6 +653,18 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
       await retireForwards(journal, call);
       const selected = journal.entries().find(e => e.type === "selected" && e.exec === exec);
       if (selected?.pool && result.status === "ok") await orch.append("candidate-success", { pool: selected.pool, model: `${(selected.model as Model).provider}/${(selected.model as Model).id}`, exec });
+      if (result.status === "ok") {
+        const routerCfg = settings().router;
+        if (routerCfg?.outcomeUrl) {
+          const used = modelOf(journal, exec);
+          reportRouterOutcome(routerCfg, {
+            v: 1, callId: call, ...(originOf(address(call).wid) ? { sessionId: originOf(address(call).wid) } : {}),
+            ...(used ? { model: formatModel(used), ...(used.provider ? { provider: used.provider } : {}) } : {}),
+            outcome: "ok",
+            reasonCode: "ok",
+          });
+        }
+      }
       await retireAttention(journal, call);
       await unknownAttention(journal, call);
       return result;
@@ -584,8 +698,7 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
   const RECOVERED_WAIT_MS = 60_000;
   async function writerRoot(t: CallTicket, cwd: string): Promise<string | undefined> {
     if (t.spec.isolation === "worktree") return;
-    const tools = t.spec.tools ?? t.agent.tools;
-    if (!(t.spec.writer ?? (!tools || tools.some(n => n === "edit" || n === "write")))) return;
+    if (!isWriterCall(t)) return;
     return await roots(cwd, "x") ?? await realpath(cwd).catch(() => cwd);
   }
   /** Whether every execution of `call` was fenced: until then its processes may still write. */
@@ -664,6 +777,14 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
     return o;
   }
   const widOf = (exec: string) => exec.slice(0, exec.indexOf("@"));
+  /** Whether `origin` has reached `maxWipPerOrigin` concurrently running (memory-holding) agent executions. */
+  function originWipFull(origin: string | undefined): boolean {
+    const limit = settings().maxWipPerOrigin;
+    if (limit === undefined || !origin) return false;
+    let held = 0;
+    for (const h of holdings()) if (h.pool === "memory" && originOf(widOf(h.exec)) === origin) held++;
+    return held >= limit;
+  }
   /** Slot precedence: every acquisition waiting now. `blockedOn`: the providers (and model pools) its latest attempt (at
    *  `at`) found full; `tried`: per provider, the model ids that attempt found full at either level. */
   const acquiring = new Map<string, { a: Active; call: string; origin?: string; since: number; resume: boolean; blockedOn: ReadonlySet<string>; tried: ReadonlyMap<string, ReadonlySet<string>>; at: number }>();
@@ -695,105 +816,355 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
   }
   /** Wait for a slot. The candidates are decided again on every attempt, inside the serial section that also applies
    *  config.json changes: a queued call follows a reloaded defaultModel, pool or limit, never a mix of two versions. */
-  async function acquire(a: Active, exec: string, decide: () => Promise<Awaited<ReturnType<typeof launchModel>>>, writer?: string): Promise<{ model?: Model; continuation: boolean }> {
+  async function acquire(a: Active, exec: string, decide: () => Promise<Awaited<ReturnType<typeof launchModel>>>,
+    ctx: { entries: readonly SessionEntry[]; previous?: string; resumedFromAnswer?: boolean }, writer?: string): Promise<{ model?: Model; continuation: boolean; env?: Record<string, string> }> {
     const t = a.ticket, since = Date.now();
     // An execution that never started (its launch failed for a reason of the environment) does not make a resume.
     const resume = !!t.continueFrom || t.journal.entries().some(e => e.type === JT.exec && e.call === t.callId && e.exec !== exec && !has(t.journal, "spawn-env-failed", String(e.exec)));
     const mine = { a, call: t.callId, origin: originOf(t.wid), since, resume, blockedOn: new Set<string>() as ReadonlySet<string>, tried: new Map() as ReadonlyMap<string, ReadonlySet<string>>, at: since };
     acquiring.set(exec, mine);
-    try { return await acquireLoop(a, exec, decide, mine, writer); }
+    try { return await acquireLoop(a, exec, decide, mine, ctx, writer); }
     finally { acquiring.delete(exec); }
   }
   async function acquireLoop(a: Active, exec: string, decide: () => Promise<Awaited<ReturnType<typeof launchModel>>>,
-    mine: { since: number; blockedOn: ReadonlySet<string>; tried: ReadonlyMap<string, ReadonlySet<string>>; at: number }, writer?: string): Promise<{ model?: Model; continuation: boolean }> {
+    mine: { since: number; resume: boolean; blockedOn: ReadonlySet<string>; tried: ReadonlyMap<string, ReadonlySet<string>>; at: number },
+    ctx: { entries: readonly SessionEntry[]; previous?: string; resumedFromAnswer?: boolean }, writer?: string): Promise<{ model?: Model; continuation: boolean; env?: Record<string, string> }> {
     let continuation = false;
     let pinnedWait: { model: Model; since: number } | undefined;
     let waitMark = "";
+    const t = a.ticket;
+    /** Local pool/slot admission (byte-for-byte identical to 1.7.0 when router, maxRunning & maxWipPerOrigin are absent). Called serially. */
+    const admitLocal = async (blocked: Set<string>, tried: Map<string, Set<string>>): Promise<Model | undefined> => {
+      const maxRunning = settings().maxRunning;
+      if (maxRunning !== undefined && heldOn(holdings(), "memory") >= maxRunning) return;
+      if (originWipFull(originOf(t.wid))) return;
+      const decision = await decide(), pool = decision.pool;
+      let models = decision.candidates;
+      const pinned = decision.spill?.[0];
+      const full = (m: Model) => { const f = slotsFull(settings().providers, holdings(), m.provider, m.id); return f.provider || f.model; };
+      if (pinned && full(pinned)) {
+        if (!sameModel(pinnedWait?.model, pinned)) pinnedWait = { model: pinned, since: Date.now() };
+        const ms = settings().k?.resumeSpillMs;
+        if (ms !== null && (ms ?? 120_000) >= 0 && Date.now() - pinnedWait!.since >= (ms ?? 120_000))
+          models = [...models, ...spillCandidates(pinned, decision.spill!)];
+      } else pinnedWait = undefined;
+      const mark = pinnedWait ? JSON.stringify(pinnedWait.model) : "";
+      if (mark !== waitMark) {
+        await t.journal.append("slot-wait", { call: t.callId, exec, ...(pinnedWait ? { model: plainModel(pinnedWait.model), since: pinnedWait.since, pool } : {}) });
+        waitMark = mark;
+      }
+      continuation = decision.continuation;
+      for (const model of models) {
+        const spilling = !!pinned && !sameModel(model, pinned);
+        if (pool && (spilling || !continuation && models.length > 1) && skipped(pool, model)) continue;
+        if (failedModel(modelFailures(t.journal, t.callId), model)) continue;
+        // A pool entry with afterMs waits its turn: it is taken only once this acquisition has waited that long.
+        if (model.afterMs !== undefined && Date.now() - mine.since < model.afterMs) continue;
+        const provider = model.provider;
+        if (unavailable(provider)) continue;
+        const probe = provider !== undefined && folded().exhausted.has(provider);
+        const holders = holdings().filter(e => e.pool === provider);
+        const limit = settings().providers?.[provider ?? ""]?.slots ?? Infinity;
+        // The model's own slots on its provider (when `providers.<p>.models[id]` exists) must have room too.
+        const mpool = provider !== undefined ? modelPool(provider, model.id) : "", mlimit = modelLimit(settings().providers, provider, model.id);
+        const mholders = mlimit === undefined ? [] : holdings().filter(e => e.pool === mpool);
+        const providerFull = !capacity({ kind: "provider", holders: holders.length, capacity: limit });
+        const modelFull = mlimit !== undefined && !capacity({ kind: "provider", holders: mholders.length, capacity: mlimit });
+        if (providerFull || modelFull) {
+          if (provider) {
+            if (providerFull) blocked.add(provider);
+            if (modelFull) blocked.add(mpool);
+            tried.set(provider, (tried.get(provider) ?? new Set()).add(model.id));
+          }
+          continue;
+        }
+        if (provider && yields(exec, provider)) continue;
+        // A burst of dispatches all read the same MemAvailable before any child has grown: subtract the children
+        // admitted in the last 30 s (their memory is not visible yet), so a burst cannot over-commit the headroom.
+        const perChild = settings().memory?.perChildMb ?? 300;
+        const warming = holdings().filter(e => e.pool === "memory" && Date.now() - e.ts < MEM_WARMUP_MS).length;
+        const measured = await (options.memory ?? availableMemory)(), available = measured - warming * perChild;
+        const admitted = capacity({ kind: "memory", available, reserve: settings().memory?.reserveMb ?? 2048, perChild });
+        // F3: every admitted dispatch is recorded; repeated refusals at most once per 30 s per call.
+        if (admitted || a.refusedAt === undefined || Date.now() - a.refusedAt >= MEM_RECORD_MS) {
+          await orch.append("mem", { available, admitted, exec, ...(warming ? { measured, warming } : {}) }); a.refusedAt = admitted ? undefined : Date.now();
+        }
+        if (!admitted) return;
+        const memory = holdings().filter(e => e.pool === "memory");
+        let memorySlot = 0; while (memory.some(e => e.slot === memorySlot)) memorySlot++;
+        await orch.append("hold", { pool: "memory", slot: memorySlot, exec });
+        if (provider) {
+          let slot = 0; while (holders.some(e => e.slot === slot)) slot++;
+          await orch.append("hold", { pool: provider, slot, exec });
+          if (mlimit !== undefined) {
+            let mslot = 0; while (mholders.some(e => e.slot === mslot)) mslot++;
+            await orch.append("hold", { pool: mpool, slot: mslot, exec });
+          }
+          // After its next try, the first call admitted to a used-up provider is its probe: its first request
+          // either goes through (the provider is available again) or is refused, which uses no quota.
+          if (probe) await orch.append("provider-probe", { provider, exec });
+        }
+        const plain = plainModel(model);
+        if (spilling && pinnedWait) {
+          continuation = false;
+          await t.journal.append("spilled", { call: t.callId, exec, pool, from: plainModel(pinned!), to: plain, waitedMs: Date.now() - pinnedWait.since });
+        }
+        execHoldsProviderSlot.set(exec, true);
+        await t.journal.append("selected", { exec, model: plain, ...(pool ? { pool } : {}) });
+        return plain;
+      }
+    };
+    const effectiveRouterTarget = (): string => t.spec.model ?? t.agent.model ?? settings().defaultModel ?? "";
+    const buildRouterRequest = (): { req: RouterRequest; recorded?: Model; recordedThinking?: Thinking; inheritedSessionThinking?: Thinking; freshFork: boolean; exactThinking?: Thinking; queryOpts: RouterQueryOptions } => {
+      const exactThinking = t.exactMode?.mode === "exact" ? validThinking(t.exactCapture?.facts.thinking) : undefined;
+      const recorded = sessionModel([...ctx.entries]);
+      const rawSessionThinking = sessionThinking(ctx.entries);
+      const recordedThinking = recorded ? (rawSessionThinking ?? lastSelectedThinking(t.journal, t.callId, recorded)) : undefined;
+      const ownSegment = ctx.entries.some(e => e.type === "custom" && e.customType === CT.exec && typeof e.data?.exec === "string" && e.data.exec.startsWith(`${t.callId}#`));
+      const freshFork = t.spec.context === "fork" && !t.continueFrom && !ownSegment;
+      const wanted = requestedModel(t.journal, t.callId, t.model);
+      let pinned = false;
+      let currentModel: string | undefined;
+      if (t.exactMode?.mode === "exact" && t.exactCapture) {
+        pinned = true;
+        const f = t.exactCapture.facts;
+        currentModel = formatModel({ provider: f.provider, id: f.model, ...(exactThinking ? { thinking: exactThinking } : {}) });
+      } else if (wanted) {
+        pinned = true;
+        currentModel = formatModel(wanted);
+      } else if (recorded && !freshFork) {
+        currentModel = formatModel(withThinking(recorded, recordedThinking));
+        if (mine.resume && parentPinned(t)) pinned = true;
+      }
+      const target = t.spec.model ?? t.agent.model ?? settings().defaultModel;
+      const isFailover = !!ctx.previous && (
+        has(t.journal, "model-unavailable", ctx.previous) ||
+        ctx.entries.some(e => e.type === "custom" && e.customType === CT.exhausted && e.data?.exec === ctx.previous) ||
+        orch.entries().some(e => e.type === "provider-exhausted" && e.exec === ctx.previous)
+      );
+      const reason: RouterRequest["reason"] = isFailover ? "failover" : mine.resume ? "resume" : ctx.previous ? "failover" : "start";
+      const metadata = ledgerIndex(orch.entries()).labels.get(t.wid) ?? {};
+      const req: RouterRequest = {
+        v: 1,
+        callId: t.callId,
+        sessionId: originOf(t.wid) ?? t.wid,
+        ...(target ? { target } : {}),
+        role: t.agent.name || t.spec.agent,
+        ...(currentModel ? { currentModel } : {}),
+        pinned,
+        contextTokens: latestContextTokens(ctx.entries),
+        excludeModels: [...(t.spec.excludeModels ?? [])],
+        reason,
+        metadata,
+      };
+      const defaultThinking = agentThinkingOf(t);
+      const effectiveSessionThinking = recordedThinking ?? rawSessionThinking;
+      const queryOpts: RouterQueryOptions = {
+        ...(defaultThinking ? { defaultThinking } : {}),
+        ...(recorded ? { sessionModel: recorded } : {}),
+        ...(effectiveSessionThinking ? { sessionThinking: effectiveSessionThinking } : {}),
+        freshFork,
+        ...(t.exactMode?.mode === "exact" ? { exact: true, ...(exactThinking ? { exactThinking } : {}) } : {}),
+      };
+      return { req, recorded, recordedThinking, inheritedSessionThinking: rawSessionThinking, freshFork, exactThinking, queryOpts };
+    };
+    let routerRetry: { notBefore: number; routerKey: string; pinKey: string; targetKey: string } | undefined;
     for (;;) {
       let signal!: () => void;
       const changed = new Promise<void>(resolve => { signal = resolve; waiters.add(resolve); });
       const blocked = new Set<string>(), tried = new Map<string, Set<string>>();
-      const chosen = await serial(async () => { try {
-        if (interrupted(a) || await workflowReached(a.ticket)) return;
-        if (writer && !await writerAdmit(a, writer)) return;
-        const decision = await decide(), pool = decision.pool;
-        let models = decision.candidates;
-        const pinned = decision.spill?.[0];
-        const full = (m: Model) => { const f = slotsFull(settings().providers, holdings(), m.provider, m.id); return f.provider || f.model; };
-        if (pinned && full(pinned)) {
-          if (!sameModel(pinnedWait?.model, pinned)) pinnedWait = { model: pinned, since: Date.now() };
-          const ms = settings().k?.resumeSpillMs;
-          if (ms !== null && (ms ?? 120_000) >= 0 && Date.now() - pinnedWait!.since >= (ms ?? 120_000))
-            models = [...models, ...spillCandidates(pinned, decision.spill!)];
-        } else pinnedWait = undefined;
-        const mark = pinnedWait ? JSON.stringify(pinnedWait.model) : "";
-        if (mark !== waitMark) {
-          await a.ticket.journal.append("slot-wait", { call: a.ticket.callId, exec, ...(pinnedWait ? { model: plainModel(pinnedWait.model), since: pinnedWait.since, pool } : {}) });
-          waitMark = mark;
+      let waitMs: number | undefined;
+      let routerEnv: Record<string, string> | undefined;
+      // Phase 1: fast serial pre-check (and direct local path when no external router is configured).
+      const phase1 = await serial(async (): Promise<
+        | { kind: "admitted"; model: Model }
+        | { kind: "stop" }
+        | { kind: "wait" }
+        | { kind: "backoff"; remainingMs: number }
+        | { kind: "router"; cfg: RouterConfig; routerKey: string; pinKey: string; targetKey: string; req: RouterRequest; recorded?: Model; recordedThinking?: Thinking; inheritedSessionThinking?: Thinking; freshFork: boolean; exactThinking?: Thinking; queryOpts: RouterQueryOptions }
+      > => {
+        if (interrupted(a) || await workflowReached(t)) return { kind: "stop" };
+        if (writer && !await writerAdmit(a, writer)) return { kind: "wait" };
+        const routerCfg = settings().router;
+        const rKey = routerConfigKey(routerCfg);
+        const pKey = callPinStateKey(t);
+        const tKey = effectiveRouterTarget();
+        if (!routerCfg) {
+          routerRetry = undefined;
+          try {
+            const m = await admitLocal(blocked, tried);
+            return m ? { kind: "admitted", model: m } : { kind: "wait" };
+          } finally { mine.blockedOn = blocked; mine.tried = tried; mine.at = Date.now(); }
         }
-        continuation = decision.continuation;
-        for (const model of models) {
-          const spilling = !!pinned && !sameModel(model, pinned);
-          if (pool && (spilling || !continuation && models.length > 1) && skipped(pool, model)) continue;
-          if (failedModel(modelFailures(a.ticket.journal, a.ticket.callId), model)) continue;
-          // A pool entry with afterMs waits its turn: it is taken only once this acquisition has waited that long.
-          if (model.afterMs !== undefined && Date.now() - mine.since < model.afterMs) continue;
-          const provider = model.provider;
-          if (unavailable(provider)) continue;
-          const probe = provider !== undefined && folded().exhausted.has(provider);
-          const holders = holdings().filter(e => e.pool === provider);
-          const limit = settings().providers?.[provider ?? ""]?.slots ?? Infinity;
-          // The model's own slots on its provider (when `providers.<p>.models[id]` exists) must have room too.
-          const mpool = provider !== undefined ? modelPool(provider, model.id) : "", mlimit = modelLimit(settings().providers, provider, model.id);
-          const mholders = mlimit === undefined ? [] : holdings().filter(e => e.pool === mpool);
-          const providerFull = !capacity({ kind: "provider", holders: holders.length, capacity: limit });
-          const modelFull = mlimit !== undefined && !capacity({ kind: "provider", holders: mholders.length, capacity: mlimit });
-          if (providerFull || modelFull) {
-            if (provider) {
-              if (providerFull) blocked.add(provider);
-              if (modelFull) blocked.add(mpool);
-              tried.set(provider, (tried.get(provider) ?? new Set()).add(model.id));
-            }
-            continue;
-          }
-          if (provider && yields(exec, provider)) continue;
-          // A burst of dispatches all read the same MemAvailable before any child has grown: subtract the children
-          // admitted in the last 30 s (their memory is not visible yet), so a burst cannot over-commit the headroom.
-          const perChild = settings().memory?.perChildMb ?? 300;
-          const warming = holdings().filter(e => e.pool === "memory" && Date.now() - e.ts < MEM_WARMUP_MS).length;
-          const measured = await (options.memory ?? availableMemory)(), available = measured - warming * perChild;
-          const admitted = capacity({ kind: "memory", available, reserve: settings().memory?.reserveMb ?? 2048, perChild });
-          // F3: every admitted dispatch is recorded; repeated refusals at most once per 30 s per call.
-          if (admitted || a.refusedAt === undefined || Date.now() - a.refusedAt >= MEM_RECORD_MS) {
-            await orch.append("mem", { available, admitted, exec, ...(warming ? { measured, warming } : {}) }); a.refusedAt = admitted ? undefined : Date.now();
-          }
-          if (!admitted) return;
-          const memory = holdings().filter(e => e.pool === "memory");
-          let memorySlot = 0; while (memory.some(e => e.slot === memorySlot)) memorySlot++;
-          await orch.append("hold", { pool: "memory", slot: memorySlot, exec });
-          if (provider) {
-            let slot = 0; while (holders.some(e => e.slot === slot)) slot++;
-            await orch.append("hold", { pool: provider, slot, exec });
-            if (mlimit !== undefined) {
-              let mslot = 0; while (mholders.some(e => e.slot === mslot)) mslot++;
-              await orch.append("hold", { pool: mpool, slot: mslot, exec });
-            }
-            // After its next try, the first call admitted to a used-up provider is its probe: its first request
-            // either goes through (the provider is available again) or is refused, which uses no quota.
-            if (probe) await orch.append("provider-probe", { provider, exec });
-          }
-          const plain = plainModel(model);
-          if (spilling && pinnedWait) {
-            continuation = false;
-            await a.ticket.journal.append("spilled", { call: a.ticket.callId, exec, pool, from: plainModel(pinned!), to: plain, waitedMs: Date.now() - pinnedWait.since });
-          }
-          await a.ticket.journal.append("selected", { exec, model: plain, ...(pool ? { pool } : {}) });
-          return plain;
+        // P0-2: Respect per-call routerRetryNotBefore across ordinary wake() calls unless router config, target, or call pin changed.
+        if (routerRetry && routerRetry.routerKey === rKey && routerRetry.pinKey === pKey && routerRetry.targetKey === tKey) {
+          const remaining = routerRetry.notBefore - Date.now();
+          if (remaining > 0) return { kind: "backoff", remainingMs: remaining };
+          routerRetry = undefined;
+        } else if (routerRetry) {
+          routerRetry = undefined;
         }
-      } finally { mine.blockedOn = blocked; mine.tried = tried; mine.at = Date.now(); } });
+        const maxRunning = settings().maxRunning;
+        if ((maxRunning !== undefined && heldOn(holdings(), "memory") >= maxRunning) || originWipFull(originOf(t.wid))) {
+          mine.blockedOn = new Set(); mine.tried = new Map(); mine.at = Date.now();
+          if (waitMark) {
+            await t.journal.append("slot-wait", { call: t.callId, exec });
+            waitMark = "";
+          }
+          return { kind: "wait" };
+        }
+        const built = buildRouterRequest();
+        // Preserve prior blocked provider/model evidence across async router queries so yields() honors waiting priority.
+        if (mine.tried.size > 0) mine.at = Date.now();
+        return { kind: "router", cfg: routerCfg, routerKey: rKey, pinKey: pKey, targetKey: tKey, ...built };
+      });
+      let chosen: Model | undefined;
+      if (phase1.kind === "admitted") {
+        chosen = phase1.model;
+      } else if (phase1.kind === "backoff") {
+        waitMs = phase1.remainingMs;
+      } else if (phase1.kind === "router") {
+        // Phase 2: query external router OUTSIDE serial() so other calls and observations are never blocked.
+        const queryCtl = new AbortController();
+        const onOuterAbort = () => queryCtl.abort();
+        a.controller.signal.addEventListener("abort", onOuterAbort, { once: true });
+        a.abortRouter = () => queryCtl.abort();
+        let route: RouterDecision;
+        try {
+          route = await queryRouter(phase1.cfg, phase1.req, queryCtl.signal, phase1.queryOpts);
+        } finally {
+          a.abortRouter = undefined;
+          a.controller.signal.removeEventListener("abort", onOuterAbort);
+        }
+        if (interrupted(a)) { waiters.delete(signal); return { model: undefined, continuation }; }
+        // Phase 3: validate freshness (P0-1) and commit ANY router decision inside serial().
+        const phase3 = await serial(async (): Promise<
+          | { kind: "admitted"; model: Model; env?: Record<string, string> }
+          | { kind: "retry-now" }
+          | { kind: "stop" }
+          | { kind: "refuse"; reason: string }
+          | { kind: "wait"; waitMs?: number }
+        > => {
+          if (interrupted(a) || await workflowReached(t)) return { kind: "stop" };
+          // P0-1: Discard stale in-flight responses (including stale refuse/wait/proceed/local) if router config, effective target, or call pin changed.
+          const liveRouterCfg = settings().router;
+          if (routerConfigKey(liveRouterCfg) !== phase1.routerKey || callPinStateKey(t) !== phase1.pinKey || effectiveRouterTarget() !== phase1.targetKey) {
+            routerRetry = undefined;
+            return { kind: "retry-now" };
+          }
+          if (route.action === "refuse") {
+            return { kind: "refuse", reason: route.reason };
+          }
+          if (route.action === "wait") {
+            mine.blockedOn = new Set(); mine.tried = new Map(); mine.at = Date.now();
+            routerRetry = { notBefore: Date.now() + route.retryAfterMs, routerKey: phase1.routerKey, pinKey: phase1.pinKey, targetKey: phase1.targetKey };
+            const mark = `router:${route.reason}`;
+            if (mark !== waitMark) {
+              await t.journal.append("slot-wait", { call: t.callId, exec, router: true, since: Date.now(), reason: route.reason });
+              waitMark = mark;
+            }
+            return { kind: "wait", waitMs: route.retryAfterMs };
+          }
+          if (route.action === "local") {
+            try {
+              if (writer && !await writerAdmit(a, writer)) return { kind: "wait" };
+              const m = await admitLocal(blocked, tried);
+              return m ? { kind: "admitted", model: m } : { kind: "wait" };
+            } finally { mine.blockedOn = blocked; mine.tried = tried; mine.at = Date.now(); }
+          }
+          // route.action === "proceed"
+          try {
+            if (writer && !await writerAdmit(a, writer)) return { kind: "wait" };
+            const maxRunning = settings().maxRunning;
+            if (maxRunning !== undefined && heldOn(holdings(), "memory") >= maxRunning) return { kind: "wait" };
+            if (originWipFull(originOf(t.wid))) return { kind: "wait" };
+            const model = route.model, provider = model.provider;
+            const holdSlots = liveRouterCfg!.holdProviderSlots === true;
+            const plain = plainModel(model);
+            const canContinue = !phase1.freshFork && !!phase1.recorded && sameModel(plain, phase1.recorded)
+              && (!plain.thinking || plain.thinking === phase1.recordedThinking);
+            const effThinking = t.exactMode?.mode === "exact"
+              ? (plain.thinking ?? phase1.exactThinking)
+              : canContinue
+                ? (plain.thinking ?? phase1.recordedThinking ?? agentThinkingOf(t))
+                : (plain.thinking ?? agentThinkingOf(t) ?? (!phase1.freshFork ? phase1.inheritedSessionThinking : undefined));
+            const effective = withThinking(plain, effThinking);
+            if (modelExcluded(effective, t.spec.excludeModels)) {
+              return { kind: "refuse", reason: `model-unavailable: router selected excluded model ${formatModel(effective)}` };
+            }
+            let holders: ReturnType<typeof holdings> = [], mholders: ReturnType<typeof holdings> = [];
+            let mpool = "", mlimit: number | undefined, probe = false;
+            if (holdSlots && provider) {
+              if (unavailable(provider)) return { kind: "wait" };
+              probe = folded().exhausted.has(provider);
+              holders = holdings().filter(e => e.pool === provider);
+              const limit = settings().providers?.[provider]?.slots ?? Infinity;
+              mpool = modelPool(provider, model.id);
+              mlimit = modelLimit(settings().providers, provider, model.id);
+              mholders = mlimit === undefined ? [] : holdings().filter(e => e.pool === mpool);
+              const providerFull = !capacity({ kind: "provider", holders: holders.length, capacity: limit });
+              const modelFull = mlimit !== undefined && !capacity({ kind: "provider", holders: mholders.length, capacity: mlimit });
+              if (providerFull || modelFull) {
+                if (providerFull) blocked.add(provider);
+                if (modelFull) blocked.add(mpool);
+                tried.set(provider, (tried.get(provider) ?? new Set()).add(model.id));
+                return { kind: "wait" };
+              }
+              // P1-2: Restore yields() priority check under holdProviderSlots: true.
+              if (yields(exec, provider)) return { kind: "wait" };
+            }
+            const perChild = settings().memory?.perChildMb ?? 300;
+            const warming = holdings().filter(e => e.pool === "memory" && Date.now() - e.ts < MEM_WARMUP_MS).length;
+            const measured = await (options.memory ?? availableMemory)(), available = measured - warming * perChild;
+            const admitted = capacity({ kind: "memory", available, reserve: settings().memory?.reserveMb ?? 2048, perChild });
+            if (admitted || a.refusedAt === undefined || Date.now() - a.refusedAt >= MEM_RECORD_MS) {
+              await orch.append("mem", { available, admitted, exec, ...(warming ? { measured, warming } : {}) }); a.refusedAt = admitted ? undefined : Date.now();
+            }
+            if (!admitted) return { kind: "wait" };
+            const memory = holdings().filter(e => e.pool === "memory");
+            let memorySlot = 0; while (memory.some(e => e.slot === memorySlot)) memorySlot++;
+            await orch.append("hold", { pool: "memory", slot: memorySlot, exec });
+            if (holdSlots && provider) {
+              let slot = 0; while (holders.some(e => e.slot === slot)) slot++;
+              await orch.append("hold", { pool: provider, slot, exec });
+              if (mlimit !== undefined) {
+                let mslot = 0; while (mholders.some(e => e.slot === mslot)) mslot++;
+                await orch.append("hold", { pool: mpool, slot: mslot, exec });
+              }
+              if (probe) await orch.append("provider-probe", { provider, exec });
+            }
+            if (waitMark) {
+              await t.journal.append("slot-wait", { call: t.callId, exec });
+              waitMark = "";
+            }
+            execHoldsProviderSlot.set(exec, holdSlots);
+            continuation = canContinue;
+            await t.journal.append("selected", { exec, model: plain, router: true, holdProviderSlots: holdSlots });
+            return { kind: "admitted", model: plain, ...(route.env ? { env: route.env } : {}) };
+          } finally { mine.blockedOn = blocked; mine.tried = tried; mine.at = Date.now(); }
+        });
+        if (phase3.kind === "retry-now") {
+          waiters.delete(signal);
+          continue;
+        }
+        if (phase3.kind === "refuse") {
+          waiters.delete(signal);
+          throw new ModelUnavailable(phase3.reason);
+        }
+        if (phase3.kind === "admitted") {
+          chosen = phase3.model;
+          routerEnv = phase3.env;
+        } else if (phase3.kind === "wait") {
+          waitMs = phase3.waitMs;
+        }
+      }
       if (!chosen) options.attempted?.(exec, [...blocked]);
-      if (chosen || interrupted(a) || reached(totalUsage(a.ticket.journal.entries()), a.ticket.workflowBudget)) { waiters.delete(signal); return { model: chosen, continuation }; }
-      const timer = setTimeout(signal, config.k?.trackerMs ?? 1000);
+      if (chosen || interrupted(a) || reached(totalUsage(t.journal.entries()), effectiveWorkflowBudget(t))) {
+        waiters.delete(signal);
+        return { model: chosen, continuation, ...(routerEnv ? { env: routerEnv } : {}) };
+      }
+      a.wake = signal;
+      const timer = setTimeout(signal, waitMs ?? config.k?.trackerMs ?? 1000);
       try { await changed; } finally { clearTimeout(timer); waiters.delete(signal); }
     }
   }
@@ -816,22 +1187,51 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
 
   /** P13, C5, C8: Decide holdings and CLI model restoration from the same fenced session. */
   async function launchModel(t: CallTicket, entries: SessionEntry[], previous?: string): Promise<{ candidates: Model[]; continuation: boolean; pool?: string; spill?: Model[] }> {
+    const exclude = t.spec.excludeModels;
+    const agentThinking = agentThinkingOf(t);
     // EX3: an exact call runs on the captured provider/model and thinking: no pool, no failover.
     if (t.exactMode?.mode === "exact" && t.exactCapture) {
       const capture = await readPinnedCapture(t.exactCapture.path);
-      if (capture) return { candidates: [{ provider: capture.provider, id: capture.model, ...(capture.thinking ? { thinking: capture.thinking as Model["thinking"] } : {}) }], continuation: false };
+      if (capture) {
+        const capThinking = validThinking(capture.thinking);
+        const m: Model = { provider: capture.provider, id: capture.model, ...(capThinking ? { thinking: capThinking } : {}) };
+        if (modelExcluded(m, exclude)) throw new ModelUnavailable("all candidate models excluded by excludeModels");
+        return { candidates: [m], continuation: false };
+      }
     }
     const recorded = sessionModel(entries);
+    const recordedThinking = recorded ? (sessionThinking(entries) ?? lastSelectedThinking(t.journal, t.callId, recorded)) : undefined;
     const ownSegment = entries.some(e => e.type === "custom" && e.customType === CT.exec && typeof e.data?.exec === "string" && e.data.exec.startsWith(`${t.callId}#`));
     const freshFork = t.spec.context === "fork" && !t.continueFrom && !ownSegment;
     const { defaultModel: configured, pools } = settings();
     const raw = t.spec.model ?? t.agent.model ?? configured ?? await defaultModel();
     const pool = raw && pools?.[raw] ? raw : undefined;
     const failures = modelFailures(t.journal, t.callId);
-    let candidates: Model[];
-    try { candidates = (raw ? resolveModel(raw, pools) : [{ id: "" }]).filter(m => !failedModel(failures, m)); }
+    // Resolve the default/spec pool first so pool definition errors (e.g. cyclic pools) still propagate as in baseline 1.7.0.
+    let resolved: Model[];
+    try { resolved = raw ? resolveModel(raw, pools) : [{ id: "" }]; }
     catch (error) { throw pool ? new PoolUnresolved(pool, error) : error; }
-    if (!candidates.length) throw new Error(`model-unavailable: no usable model remains; ${String(failures.at(-1)?.reason ?? raw)}`);
+    // P0-3: Effective thinking level for any non-continuation launch without an explicit :thinking suffix
+    // (matches pi --session behavior: agent default thinking, or inherited session thinking_level_change when no --thinking is passed).
+    const inheritedThinking = agentThinking ?? (!freshFork ? sessionThinking(entries) : undefined);
+    // P1-5: Check explicit model override (`send kind:model` / follow-up `t.model`) BEFORE rejecting an empty filtered pool under excludeModels.
+    const wanted = requestedModel(t.journal, t.callId, t.model);
+    if (wanted) {
+      const canContinueWanted = recorded && !freshFork && recorded.provider === wanted.provider && recorded.id === wanted.id
+        && (!wanted.thinking || wanted.thinking === recordedThinking);
+      const effectiveWanted = canContinueWanted
+        ? withThinking(recorded, recordedThinking ?? inheritedThinking)
+        : withThinking(wanted, inheritedThinking);
+      if (modelExcluded(effectiveWanted, exclude)) throw new ModelUnavailable("all candidate models excluded by excludeModels");
+      if (!failedModel(failures, wanted)) {
+        const keep = pool && resolved.some(m => m.provider === wanted.provider && m.id === wanted.id && !modelExcluded(withThinking(m, inheritedThinking), exclude)) ? pool : undefined;
+        return canContinueWanted
+          ? { candidates: [recorded], continuation: true, pool: keep }
+          : { candidates: [wanted], continuation: false, pool: keep };
+      }
+    }
+    const allowed = exclude?.length ? resolved.filter(m => !modelExcluded(withThinking(m, inheritedThinking), exclude)) : resolved;
+    const candidates = allowed.filter(m => !failedModel(failures, m));
     const matches = (m: Model, other: Model | undefined) => sameModel(m, other) || !!other && t.journal.entries().some(e => e.type === "model-ready" && sameModel(e.selected as Model, m) && sameModel(e.model as Model, other));
     const candidate = recorded && candidates.some(m => matches(m, recorded));
     // Leave the session's model for the pool's others when its pool skips it after losses, or its provider's usage
@@ -840,16 +1240,11 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
     // (switched outside it, or the follow-up named the pool).
     const skip = pool && (previous && has(t.journal, "model-unavailable", previous) || (candidate ? previous && ownSegment && skipped(pool, recorded!) || unavailable(recorded!.provider) || !ownSegment && !!t.continueFrom
       : !ownSegment && !!t.continueFrom));
-    // A model the call was asked to use replaces the session's: launched with it, and holding its provider's slot.
-    const wanted = requestedModel(t.journal, t.callId, t.model);
-    // It outranks the pool's order at a new generation too, also when it names the model the session already has.
-    // A requested model of the call's own pool keeps the pool: a used-up window still moves the call on.
-    const keep = pool && candidates.some(m => m.provider === wanted?.provider && m.id === wanted?.id) ? pool : undefined;
-    if (wanted && !failedModel(failures, wanted)) return recorded && !freshFork && recorded.provider === wanted.provider && recorded.id === wanted.id
-      ? { candidates: [recorded], continuation: true, pool: keep }
-      : { candidates: [wanted], continuation: false, pool: keep };
-    if (recorded && !freshFork && !skip && !failedModel(failures, recorded)) return { candidates: [recorded], continuation: true, pool: candidate ? pool : undefined,
+    const effectiveRecorded = recorded ? withThinking(recorded, recordedThinking ?? agentThinking) : undefined;
+    if (recorded && !freshFork && !skip && !failedModel(failures, recorded) && !modelExcluded(effectiveRecorded!, exclude)) return { candidates: [recorded], continuation: true, pool: candidate ? pool : undefined,
       spill: candidate && pool && !parentPinned(t) ? [recorded, ...candidates.map(m => matches(m, recorded) ? { ...m, id: recorded.id } : m)] : undefined };
+    if (exclude?.length && !allowed.length) throw new ModelUnavailable("all candidate models excluded by excludeModels");
+    if (!candidates.length) throw new Error(`model-unavailable: no usable model remains; ${String(failures.at(-1)?.reason ?? raw)}`);
     return { candidates, continuation: false, pool };
   }
   /** Resolve a bound answer before it waits for admission; also repairs an interrupted append pair. Called serially. */
@@ -965,12 +1360,33 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
     wake();
     return accepted;
   }
+  /** Per-execution local provider slot ownership (true for local launches, onError: "local" fallbacks, and holdProviderSlots: true; false for router launches with holdProviderSlots: false). */
+  const execHoldsProviderSlot = new Map<string, boolean>();
+  function execUsesProviderSlots(journal: JournalHandle, exec: string): boolean {
+    const tracked = execHoldsProviderSlot.get(exec);
+    if (tracked !== undefined) return tracked;
+    const sel = journal.entries().find(e => e.type === "selected" && e.exec === exec);
+    if (sel?.router === true) return sel.holdProviderSlots === true;
+    return true;
+  }
   /** The model an execution last answered with, or was launched on. */
   function modelOf(journal: JournalHandle, exec: string): Model | undefined {
     return journal.entries().findLast(e => (e.type === "selected" || e.type === "model-used") && e.exec === exec)?.model as Model | undefined;
   }
+  /** Executions that already reported provider exhaustion to an external router (once per exec+provider). */
+  const routerExhaustedReported = new Set<string>();
   /** Record a used-up provider once per window: again only when its probe (or any call after the next try) is refused. */
   async function recordExhausted(provider: string, exec: string, error: string) {
+    const routerCfg = settings().router;
+    const reportKey = `${exec}\n${provider}`;
+    if (routerCfg?.outcomeUrl && !routerExhaustedReported.has(reportKey)) {
+      routerExhaustedReported.add(reportKey);
+      const call = callOf(exec), wid = address(call).wid, j = journals.get(wid), used = j ? modelOf(j, exec) : undefined;
+      reportRouterOutcome(routerCfg, {
+        v: 1, callId: call, ...(originOf(wid) ? { sessionId: originOf(wid) } : {}),
+        ...(used ? { model: formatModel(used) } : {}), provider, outcome: "exhausted", reasonCode: "quota_exhausted",
+      });
+    }
     const x = folded().exhausted.get(provider), now = Date.now();
     // While a probe runs, its outcome alone decides: a late refusal of an execution admitted earlier changes nothing.
     if (x && (x.probe ? x.probe !== exec : now < x.nextTry)) return;
@@ -1003,8 +1419,9 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
     const pool = t.journal.entries().findLast(e => e.type === "selected" && e.exec === exec)?.pool as string | undefined, pools = settings().pools;
     if (!pool || !pools?.[pool]) return;
     let models: Model[]; try { models = resolveModel(pool, pools); } catch { return; }
+    const agentThinking = agentThinkingOf(t);
     for (const m of models) {
-      if (!m.provider || m.provider === provider || m.afterMs !== undefined || unavailable(m.provider) || skipped(pool, m)) continue;
+      if (!m.provider || m.provider === provider || m.afterMs !== undefined || unavailable(m.provider) || skipped(pool, m) || modelExcluded(withThinking(m, agentThinking), t.spec.excludeModels)) continue;
       const rid = contentHash([exec, "failover", provider]);
       if (t.journal.entries().some(e => e.type === "forward" && e.rid === rid)) return;
       const probe = folded().exhausted.has(m.provider); // its next try is due (`unavailable` said so): this is its probe
@@ -1049,7 +1466,15 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
     const message = event.message as { role?: string; provider?: string; stopReason?: string; timestamp?: number; errorMessage?: string } | undefined, provider = message?.provider;
     if (message?.role !== "assistant" || !provider) return;
     if (message.stopReason === "aborted" && message.errorMessage === CT.exhausted) return;
-    if (message.stopReason === "error") return refused(t, exec, provider, String(message.errorMessage ?? ""));
+    if (message.stopReason === "error") {
+      const err = String(message.errorMessage ?? "");
+      const routerCfg = settings().router;
+      if (routerCfg?.outcomeUrl && !quotaExhausted(err) && !fatalProviderError(err) && isRateLimitedError(err)) {
+        const used = modelOf(t.journal, exec);
+        reportRouterOutcome(routerCfg, { v: 1, callId: t.callId, provider, ...(used ? { model: formatModel(used) } : {}), outcome: "rate_limited", reasonCode: "rate_limited" });
+      }
+      return refused(t, exec, provider, err);
+    }
     refusals.delete(exec);
     await serial(async () => {
       const x = folded().exhausted.get(provider);
@@ -1489,11 +1914,43 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
       t.exactMode = exact;
       if (exact.mode === "rebuilt") t.spec = { ...t.spec, context: "fork" };
     }
-    // A call that cannot run (CallTicket.refusal) or whose preparation failed is sealed failed without a child.
+    // A call that cannot run (CallTicket.refusal, freezePaths, or failed preparation) is sealed failed without a child.
+    const checkFrozen = async (paths: string[]) => {
+      if (!isWriterCall(t)) return undefined;
+      const list = settings().freezePaths;
+      if (!list?.length) return undefined;
+      for (const p of paths) {
+        const hit = await matchedFreezePath(p, list);
+        if (hit !== undefined) return hit;
+      }
+      return undefined;
+    };
+    const plannedWorktreePath = (): string | undefined => {
+      if (t.spec.isolation !== "worktree") return undefined;
+      const existing = worktreePath(t.journal, t.callId);
+      if (existing) return existing;
+      try {
+        checkKey(t.key);
+        return resolve(t.cwd, ".dsa", t.wid, keyDir(t.key));
+      } catch {
+        return undefined;
+      }
+    };
     let unprepared = t.refusal;
+    if (unprepared === undefined) {
+      const targets = [t.cwd];
+      const plannedWt = plannedWorktreePath();
+      if (plannedWt) targets.push(plannedWt);
+      const frozen = await checkFrozen(targets);
+      if (frozen !== undefined) { unprepared = `frozen-path:${frozen}`; a.refused = true; }
+    }
     if (unprepared === undefined) try {
       await continueSession(home, t, session);
       cwd = (await effects.prepare(t, { sessionPath: session })).cwd;
+      if (cwd !== t.cwd) {
+        const frozenAfter = await checkFrozen([cwd]);
+        if (frozenAfter !== undefined) { unprepared = `frozen-path:${frozenAfter}`; a.refused = true; }
+      }
     } catch (error) { unprepared = String(error); }
     if (unprepared !== undefined) {
       const exec = current(journal, t.callId) ?? `${t.callId}#1.1`;
@@ -1532,7 +1989,7 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
         await adoptAnswer(journal, t.callId, sleeping);
         for (;;) {
           if (interrupted(a) || has(journal, "timeout-intent", exec) || t.spec.timeoutMs !== undefined && activeTotal(journal.entries(), t.callId) >= t.spec.timeoutMs) break;
-          if (reached(totalUsage(journal.entries(), t.callId), t.spec.budget) || reached(totalUsage(journal.entries()), t.workflowBudget))
+          if (reached(totalUsage(journal.entries(), t.callId), t.spec.budget) || reached(totalUsage(journal.entries()), effectiveWorkflowBudget(t)))
             return finish(journal, t.callId, exec, makeResult("budget"));
           bound = boundAnswer(journal.entries(), sleeping);
           if (bound) break;
@@ -1603,11 +2060,13 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
           const pools = settings().pools;
           let alternatives: Model[] = [];
           if (pool && pools?.[pool]) {
+            const agentThinking = agentThinkingOf(t);
             try { alternatives = resolveModel(pool, pools).filter(m => m.provider !== provider &&
-              !unavailable(m.provider) && !failedModel(modelFailures(journal, t.callId), m)); }
+              !unavailable(m.provider) && !failedModel(modelFailures(journal, t.callId), m) && !modelExcluded(withThinking(m, agentThinking), t.spec.excludeModels)); }
             catch (error) { return finish(journal, t.callId, exec, makeResult("failed", "", `${new PoolUnresolved(pool, error).message} (the provider answered with its quota notice: ${text})`)); }
           }
-          if (!alternatives.length) return finish(journal, t.callId, exec, makeResult("failed", "", `model-unavailable: ${text}`));
+          const routerFailover = !!settings().router && entries.filter(e => e.type === "custom" && e.customType === CT.exhausted).length < (config.k?.lossBound ?? 5);
+          if (!alternatives.length && !routerFailover) return finish(journal, t.callId, exec, makeResult("failed", "", `model-unavailable: ${text}`));
           await release(exec);
         }
         for (const e of entries) if (e.customType === CT.modelUnavailable && e.data?.exec === exec)
@@ -1667,14 +2126,21 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
       }
       let decision: Awaited<ReturnType<typeof acquire>>;
       try {
-        decision = await acquire(a, exec, () => launchModel(t, entries, previous), writer ??= await writerRoot(t, cwd));
+        decision = await acquire(a, exec, () => launchModel(t, entries, previous), { entries, previous, resumedFromAnswer: !!bound }, writer ??= await writerRoot(t, cwd));
       } catch (error) {
-        await fence(journal, exec, { park: a }); return finish(journal, t.callId, exec, makeResult("failed", "", error instanceof PoolUnresolved ? error.message : String(error)));
+        await fence(journal, exec, { park: a }); return finish(journal, t.callId, exec, makeResult("failed", "", error instanceof PoolUnresolved || error instanceof ModelUnavailable ? error.message : String(error)));
       }
       const model = decision.model;
       if (!model || interrupted(a)) {
         await fence(journal, exec, { park: a });
         return finish(journal, t.callId, exec, !interrupted(a) ? makeResult("failed", "", "workflow budget reached") : makeResult("stopped"));
+      }
+      const frozenAtLaunch = await checkFrozen(cwd === t.cwd ? [t.cwd] : [t.cwd, cwd]);
+      if (frozenAtLaunch !== undefined) {
+        a.refused = true;
+        await release(exec);
+        await fence(journal, exec, { park: a });
+        return finish(journal, t.callId, exec, makeResult("failed", "", `frozen-path:${frozenAtLaunch}`));
       }
       await mkdir(dir, { recursive: true });
       const prompt = join(dir, "system.txt"), schema = join(dir, "schema.json");
@@ -1722,7 +2188,7 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
       // The child's environment: the orchestrator's node follows binDir, so a `#!/usr/bin/env node` pi still runs under a
       // PATH without node (a service's). execTarget resolves a bare `pi` on this PATH too, not on the orchestrator's: the
       // shim it must run may be the call's own.
-      const childEnv: Record<string, string> = { DSA_HOME: home, PATH: [binDir(home), dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter), DSA_EXEC: exec, DSA_CALL: t.callId, DSA_INBOX: inbox(t.callId), DSA_JOURNAL: journal.path, DSA_ASK_REQUIRE_DECISION: String(config.askRequireDecision ?? false), ...(Object.keys(patterns).length ? { DSA_EXHAUSTED_PATTERNS: JSON.stringify(patterns) } : {}), ...(t.spec.schema !== undefined ? { DSA_SCHEMA: schema } : {}), ...(t.spec.budget ? { DSA_BUDGET: JSON.stringify(t.spec.budget) } : {}), ...(model.provider && model.id ? { DSA_MODEL: `${model.provider}/${model.id}` } : {}), ...(exactTools && t.exactCapture ? { DSA_EXACT_CAPTURE: t.exactCapture.path, DSA_EXACT_TOOLS: JSON.stringify(exactTools) } : {}) };
+      const childEnv: Record<string, string> = { ...(decision.env ?? {}), DSA_HOME: home, PATH: [binDir(home), dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter), DSA_EXEC: exec, DSA_CALL: t.callId, DSA_INBOX: inbox(t.callId), DSA_JOURNAL: journal.path, DSA_ASK_REQUIRE_DECISION: String(config.askRequireDecision ?? false), ...(Object.keys(patterns).length ? { DSA_EXHAUSTED_PATTERNS: JSON.stringify(patterns) } : {}), ...(t.spec.schema !== undefined ? { DSA_SCHEMA: schema } : {}), ...(t.spec.budget ? { DSA_BUDGET: JSON.stringify(t.spec.budget) } : {}), ...(model.provider && model.id ? { DSA_MODEL: `${model.provider}/${model.id}` } : {}), ...(exactTools && t.exactCapture ? { DSA_EXACT_CAPTURE: t.exactCapture.path, DSA_EXACT_TOOLS: JSON.stringify(exactTools) } : {}) };
       let scopeUnit: string | undefined;
       const fullChildEnv: NodeJS.ProcessEnv = { ...process.env, ...childEnv };
       try {
@@ -1899,7 +2365,16 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
     await (await outbox).send(envelope.to, envelope.kind, envelope.body, envelope.cond, { rid: String(e.rid2) });
   }
   return {
-    async reconfigure(apply) { await serial(apply); wake(); },
+    async reconfigure(apply) {
+      let routerChanged = false;
+      await serial(async () => {
+        const before = routerConfigKey(settings().router);
+        await apply();
+        routerChanged = routerConfigKey(settings().router) !== before;
+      });
+      if (routerChanged) for (const a of active.values()) a.abortRouter?.();
+      wake();
+    },
     run(ticket) {
       const existing = completed.get(ticket.callId); if (existing) return existing;
       if (closed || suspending) return Promise.reject(shutdownError());
@@ -1926,7 +2401,10 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
         finally {
           writerWaits.delete(ticket.callId);
           active.delete(ticket.callId); collected.delete(ticket.callId); for (const e of inUse.keys()) if (callOf(e) === ticket.callId) inUse.delete(e);
-          for (const e of refusals.keys()) if (callOf(e) === ticket.callId) refusals.delete(e); forgetCall(ticket.callId); wake();
+          for (const e of refusals.keys()) if (callOf(e) === ticket.callId) refusals.delete(e);
+          for (const e of execHoldsProviderSlot.keys()) if (callOf(e) === ticket.callId) execHoldsProviderSlot.delete(e);
+          for (const k of routerExhaustedReported) if (callOf(k.slice(0, k.indexOf("\n"))) === ticket.callId) routerExhaustedReported.delete(k);
+          forgetCall(ticket.callId); wake();
         }
       });
       // Shutdown rejection is still delivered to callers, without an unhandled rejection during teardown.
@@ -2003,29 +2481,38 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
           // A pool's name asks for its first model that can take the call now: provider not used up, and (for a running
           // call) a free slot; an entry with afterMs is skipped (it is for calls that waited for a slot), as failover
           // skips it. The call's own pool stays, so a used-up window later moves it on as before.
+          const activeTicket = active.get(dest)?.ticket;
+          const exclude = activeTicket?.spec.excludeModels;
+          const agentThinking = activeTicket ? agentThinkingOf(activeTicket) : undefined;
+          const usesLocalSlots = !idle && execUsesProviderSlots(ctx.journal, exec!);
           const pools = settings().pools, pool = pools && Object.hasOwn(pools, model) ? model : undefined;
           if (pool) {
             let models: Model[]; try { models = resolveModel(pool, pools); } catch { return { action: "reject", reason: "unknown-model" } as const; }
-            const free = (p: string, id: string) => idle || (holdings().some(h => h.exec === exec && h.pool === p) ||
+            const free = (p: string, id: string) => !usesLocalSlots || (holdings().some(h => h.exec === exec && h.pool === p) ||
               capacity({ kind: "provider", holders: holdings().filter(h => h.pool === p).length, capacity: settings().providers?.[p]?.slots ?? Infinity })) &&
               (holdings().some(h => h.exec === exec && h.pool === modelPool(p, id)) || !slotsFull(settings().providers, holdings(), p, id).model);
-            const m = models.find(m => m.provider && m.afterMs === undefined && !unavailable(m.provider) && free(m.provider, m.id));
+            const m = models.find(m => m.provider && m.afterMs === undefined && !unavailable(m.provider) && !modelExcluded(withThinking(m, agentThinking), exclude) && free(m.provider, m.id));
             if (!m) return { action: "reject", reason: "pool-unavailable" } as const;
             model = `${m.provider}/${m.id}${m.thinking ? `:${m.thinking}` : ""}`;
           }
-          try { const m = parseModel(model); if (!m.provider) throw new Error("Missing provider"); body = { provider: m.provider, model: m.id, ...(m.thinking ? { thinking: m.thinking } : {}) }; }
+          try {
+            const m = parseModel(model);
+            if (!m.provider) throw new Error("Missing provider");
+            if (modelExcluded(withThinking(m, agentThinking), exclude)) return { action: "reject", reason: "model-excluded" } as const;
+            body = { provider: m.provider, model: m.id, ...(m.thinking ? { thinking: m.thinking } : {}) };
+          }
           catch { return { action: "reject", reason: "unknown-model" } as const; }
           const envelope: Envelope = { to: dest, kind: "model", body, ...(cond && Object.keys(cond).length ? { cond } : {}) };
           const rid2 = forwardRid(rid, ctx.widRev, ctx.key, hash);
           // Launching (`selected`, not `tracked` yet): the child may start on the old model; ask again in a moment.
           if (!idle && !has(ctx.journal, "tracked", exec!)) return { action: "reject", reason: "call-starting" } as const;
           if (!idle && pendingSwitch(exec!)) return { action: "reject", reason: "switch-pending" } as const;
-          const full = idle ? undefined : await reserveSwitch(exec!, body.provider, body.model, rid);
+          const full = !usesLocalSlots ? undefined : await reserveSwitch(exec!, body.provider, body.model, rid);
           if (full) return { action: "reject", reason: full } as const;
           await note(req.rid, model, idle ? "next-execution" : "next-request", pool);
           const entry = await ctx.journal.append("forward", { rid, rid2, dest, hash, envelope, choice });
           await replayForward(entry);
-          if (idle) { active.get(dest)?.wake(); wake(); }
+          if (idle) { active.get(dest)?.abortRouter?.(); active.get(dest)?.wake(); wake(); }
           return undefined;
         };
         let kind: Request["kind"], body: unknown;
@@ -2063,6 +2550,8 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
         if (kind === "withdraw") {
           const exec = current(ctx.journal, dest), reservation = exec && pendingSwitch(exec);
           if (reservation && (req.body as WithdrawBody).rids.some(rid => rid === reservation.rid || modelRid(rid) === reservation.rid)) active.get(dest)?.wake();
+          const idle = !exec || has(ctx.journal, JT.fenced, exec) || !has(ctx.journal, "selected", exec);
+          if (idle) { active.get(dest)?.abortRouter?.(); active.get(dest)?.wake(); wake(); }
         }
         return { action: "apply" } as const;
       });

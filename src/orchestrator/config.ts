@@ -10,9 +10,10 @@ import { join } from "node:path";
 import { contentHash } from "../kernel/ids.ts";
 import type { JournalHandle } from "../types.ts";
 import type { OrchestratorConfig } from "./contract.ts";
+import { routerAllowEnvEntryProblem } from "./router.ts";
 
 /** The keys the orchestrator reads; config.json also holds pi-side settings (ui, onQuit) that it ignores. */
-const KEYS = ["defaultModel", "pools", "providers", "memory", "limits", "writerLock", "askRequireDecision", "exactCapture", "k"] as const;
+const KEYS = ["defaultModel", "pools", "providers", "memory", "limits", "maxRunning", "maxWipPerOrigin", "defaultUsageBudget", "freezePaths", "router", "writerLock", "askRequireDecision", "exactCapture", "k"] as const;
 const K = ["lossBound", "checkpointMs", "stallMs", "progressMs", "switchTimeoutMs", "idleExitMs", "trackerMs", "hibernateMs", "spawnBudget", "probeMs", "eventRetentionMs", "waitCheckMs", "resumeSpillMs"];
 
 export const configPath = (home: string) => join(home, "config.json");
@@ -26,14 +27,83 @@ export const configHash = (config: OrchestratorConfig) => contentHash(orchestrat
 
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const count = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const MAX_ROUTER_TIMEOUT_MS = 2_147_483_647;
 /** What is wrong with a parsed config.json for the orchestrator, or undefined. Unknown keys are allowed. */
 export function configProblem(raw: unknown): string | undefined {
   if (!record(raw)) return "config.json must be a JSON object";
-  const { defaultModel, pools, providers, memory, limits, writerLock, askRequireDecision, exactCapture, k } = raw;
+  const { defaultModel, pools, providers, memory, limits, maxRunning, maxWipPerOrigin, defaultUsageBudget, freezePaths, router, writerLock, askRequireDecision, exactCapture, k } = raw;
   if (askRequireDecision !== undefined && typeof askRequireDecision !== "boolean") return 'askRequireDecision must be a boolean';
   if (exactCapture !== undefined && typeof exactCapture !== "boolean") return "exactCapture must be a boolean";
   if (writerLock !== undefined && writerLock !== "queue" && writerLock !== "off") return 'writerLock must be "queue" or "off"';
   if (defaultModel !== undefined && typeof defaultModel !== "string") return "defaultModel must be a string";
+  if (maxRunning !== undefined && (!Number.isSafeInteger(maxRunning) || Number(maxRunning) < 1)) return "maxRunning must be a positive integer";
+  if (maxWipPerOrigin !== undefined && (!Number.isSafeInteger(maxWipPerOrigin) || Number(maxWipPerOrigin) < 1)) return "maxWipPerOrigin must be a positive integer";
+  if (defaultUsageBudget !== undefined) {
+    if (!record(defaultUsageBudget)) return "defaultUsageBudget must be { costUsd?, tokens? }";
+    for (const key of Object.keys(defaultUsageBudget)) {
+      if (key !== "costUsd" && key !== "tokens") return `defaultUsageBudget.${key} is not a budget key (costUsd, tokens)`;
+    }
+    if (defaultUsageBudget.costUsd === undefined && defaultUsageBudget.tokens === undefined)
+      return "defaultUsageBudget must set at least one of costUsd or tokens";
+    for (const key of ["costUsd", "tokens"] as const) {
+      if (defaultUsageBudget[key] !== undefined && !count(defaultUsageBudget[key]))
+        return `defaultUsageBudget.${key} must be a nonnegative number`;
+    }
+  }
+  if (freezePaths !== undefined) {
+    if (!Array.isArray(freezePaths) || !freezePaths.every(v => typeof v === "string" && v.trim() !== ""))
+      return "freezePaths must be an array of non-empty strings";
+  }
+  if (router !== undefined) {
+    if (!record(router)) return "router must be a JSON object";
+    const routerKeys = ["url", "command", "outcomeUrl", "headers", "allowEnv", "tokenEnv", "outcomeTokenEnv", "timeoutMs", "onError", "holdProviderSlots"];
+    for (const key of Object.keys(router)) {
+      if (!routerKeys.includes(key)) return `router.${key} is not a router key (${routerKeys.join(", ")})`;
+    }
+    const hasUrl = router.url !== undefined, hasCommand = router.command !== undefined;
+    if (hasUrl === hasCommand) return "router must set exactly one of url or command";
+    if (hasUrl) {
+      if (typeof router.url !== "string" || !router.url.trim()) return "router.url must be a non-empty http(s) URL";
+      try {
+        const parsed = new URL(router.url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "router.url must be an http:// or https:// URL";
+      } catch { return "router.url must be a valid http(s) URL"; }
+    }
+    if (hasCommand) {
+      if (!Array.isArray(router.command) || !router.command.length || !router.command.every(v => typeof v === "string") || !String(router.command[0]).trim())
+        return "router.command must be a non-empty array of strings";
+    }
+    if (router.outcomeUrl !== undefined) {
+      if (typeof router.outcomeUrl !== "string" || !router.outcomeUrl.trim()) return "router.outcomeUrl must be a non-empty http(s) URL";
+      try {
+        const parsed = new URL(router.outcomeUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "router.outcomeUrl must be an http:// or https:// URL";
+      } catch { return "router.outcomeUrl must be a valid http(s) URL"; }
+    }
+    if (router.headers !== undefined) {
+      if (!record(router.headers)) return "router.headers must map header names to strings";
+      for (const [hk, hv] of Object.entries(router.headers)) {
+        if (!hk.trim() || typeof hv !== "string") return `router.headers.${hk} must be a string`;
+      }
+    }
+    if (router.allowEnv !== undefined) {
+      if (!Array.isArray(router.allowEnv)) return "router.allowEnv must be an array of env var names or <PREFIX>_* patterns";
+      for (const [i, entry] of router.allowEnv.entries()) {
+        const err = routerAllowEnvEntryProblem(entry);
+        if (err) return `router.allowEnv[${i}] ${err}`;
+      }
+    }
+    if (router.tokenEnv !== undefined && (typeof router.tokenEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(router.tokenEnv)))
+      return "router.tokenEnv must be a valid environment variable name";
+    if (router.outcomeTokenEnv !== undefined && (typeof router.outcomeTokenEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(router.outcomeTokenEnv)))
+      return "router.outcomeTokenEnv must be a valid environment variable name";
+    if (router.timeoutMs !== undefined && (!Number.isSafeInteger(router.timeoutMs) || Number(router.timeoutMs) < 1 || Number(router.timeoutMs) > MAX_ROUTER_TIMEOUT_MS))
+      return `router.timeoutMs must be an integer between 1 and ${MAX_ROUTER_TIMEOUT_MS}`;
+    if (router.onError !== undefined && router.onError !== "wait" && router.onError !== "local" && router.onError !== "fail")
+      return 'router.onError must be "wait", "local", or "fail"';
+    if (router.holdProviderSlots !== undefined && typeof router.holdProviderSlots !== "boolean")
+      return "router.holdProviderSlots must be a boolean";
+  }
   if (pools !== undefined) {
     if (!record(pools)) return "pools must map names to model lists";
     for (const [name, list] of Object.entries(pools)) {

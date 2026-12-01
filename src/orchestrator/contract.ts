@@ -7,6 +7,30 @@ import type { ExactReason } from "./exact.ts";
 import type { CallId, CallResult, CallSpec, JournalHandle, Request, ResourceLimits, Wid, WidRev } from "../types.ts";
 import type { SweepSeed } from "./executor/sweep.ts";
 
+/** Optional external stateless router & backpressure adapter in config.json. */
+export interface RouterConfig {
+  /** HTTP endpoint for POST route decisions, e.g. "http://127.0.0.1:7890/v1/route". */
+  url?: string;
+  /** Optional local executable adapter [cmd, ...args]: receives JSON on stdin, outputs JSON on stdout. */
+  command?: string[];
+  /** Optional fire-and-forget HTTP endpoint for outcome feedback (exhausted/rate_limited/ok). */
+  outcomeUrl?: string;
+  /** Optional static HTTP headers sent to url/outcomeUrl. */
+  headers?: Record<string, string>;
+  /** Optional extra environment variable names or `<PREFIX>_*` patterns that the router may pass through to child processes (in addition to `PI_ROUTER_*`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`). `DSA_*` and critical runtime/loader vars are always rejected. */
+  allowEnv?: string[];
+  /** Optional env var name holding Bearer token sent as Authorization header. */
+  tokenEnv?: string;
+  /** Optional env var name holding Bearer token for outcomeUrl (falls back to tokenEnv when omitted). */
+  outcomeTokenEnv?: string;
+  /** Per-request timeout in ms (integer 1..2147483647, default 2000). */
+  timeoutMs?: number;
+  /** Behavior when router is unreachable or errors: "wait" (default, fail-closed backpressure), "local" (fall back to local pools), or "fail" (seal call failed). */
+  onError?: "wait" | "local" | "fail";
+  /** Whether dsa still holds provider/model slots in orchestrator.jsonl when router is active. Default: false (router/proxy owns HTTP concurrency; dsa enforces maxRunning + memory + writerLock). */
+  holdProviderSlots?: boolean;
+}
+
 /** User configuration: $DSA_HOME/config.json (all optional). */
 export interface OrchestratorConfig {
   /** Default model when neither the call nor the agent names one (before pi's own settings default). */
@@ -16,6 +40,16 @@ export interface OrchestratorConfig {
    *  and an exact run falls back (reason `no-capture`). */
   exactCapture?: boolean;
   defaultModel?: string;
+  /** Optional host-wide cap on concurrently running agent executions (decoupled from provider HTTP slots). */
+  maxRunning?: number;
+  /** Optional per-origin cap on concurrently running non-command agent executions (queues politely when reached). */
+  maxWipPerOrigin?: number;
+  /** Optional default workflow usage budget (P31) applied when a workflow does not specify its own usageBudget. */
+  defaultUsageBudget?: { costUsd?: number; tokens?: number };
+  /** Optional list of directory path prefixes where writer calls are refused cleanly with "frozen-path:<prefix>". */
+  freezePaths?: string[];
+  /** Optional external stateless router & backpressure adapter. */
+  router?: RouterConfig;
   /** Model pools: name -> ordered "provider/id[:thinking]" candidates (P12, D10); an entry `{ model, afterMs }` is
    *  taken only by a call that has waited `afterMs` for a slot. */
   pools?: Record<string, PoolEntry[]>;
