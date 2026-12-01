@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.8.0
+
+- **Optional external model router hook (#14)**: Configure `router` in `config.json` (`url` HTTP endpoint or local `command` executable) to delegate model selection, waiting, and capacity decisions to an external router without coupling `pi-durable-subagents` to any specific router service:
+  - Supports `outcomeUrl` (sending structured outcome fields only, never raw error/assistant text, with optional `outcomeTokenEnv` auth isolation), `onError` (`"wait" | "local" | "fail"`), `holdProviderSlots`, per-call retry backoff (`routerRetryNotBefore`), and bounded 1 MiB streaming response/stdout caps with process-tree timeout cleanup.
+  - Enforces client-side safety rails: external routers must return a qualified `provider/id[:thinking]` model, cannot mutate pinned models/thinking levels or return excluded models, and can pass child environment variables only through an allowlist (`PI_ROUTER_*`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, plus optional user-configured `router.allowEnv` exact keys or `<PREFIX>_*` patterns) while unconditionally blocking sensitive/loader/shell/system variables (`DSA_*`, `LD_*`, `DYLD_*`, `PATH`, `PATHEXT`, `COMSPEC`, `SystemRoot`, `windir`, `SystemDrive`, `SHELL`, `HOME`, `USERPROFILE`, `NODE_OPTIONS`, `NODE_PATH`, `BASH_ENV`, `ENV`, `IFS`).
+- **Global concurrency cap & model exclusions (#14)**:
+  - Add `maxRunning` in `config.json` to cap total concurrent running agent calls across all providers.
+  - Add `excludeModels` on run/call specs (supporting `provider/id[:thinking]`, bare `provider`/`id`, and `family:<token>`) honored by both local pool selection and external router validation.
+- **Orchestrator guardrails (#14)**:
+  - Add optional `guardrails` in `config.json` (live-reloaded): `maxWipPerOrigin` (cap concurrent active calls per origin session), `defaultUsageBudget` (fallback per-call token/USD budget applied live to queued calls), and `freezePaths` (block write-capable agent launches targeting protected workspace paths, including worktree targets).
+- **Process visibility (#14)**: Set the orchestrator process title to `dsa-orch` for clearer monitoring in process tables.
+
 ## 1.7.0
 
 - **Per-subagent process-tree resource limits (#13)**: Cap each subagent (agent calls and command calls) across its entire process tree via global `config.json` `limits` (live-reloaded) or per-call / run-level `limits` (`{ memoryMb?, maxProcesses?, cpuPercent?, graceMs?, strict? }`, merged field-by-field):
