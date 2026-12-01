@@ -189,6 +189,9 @@ test("configProblem validates maxRunning and router strictly", () => {
   assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["PATH"] } })), /not allowed in router\.allowEnv/);
   assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["LD_*"] } })), /not allowed in router\.allowEnv/);
   assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["NODE_OPTIONS"] } })), /not allowed in router\.allowEnv/);
+  assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["SystemRoot"] } })), /not allowed in router\.allowEnv/);
+  assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["windir"] } })), /not allowed in router\.allowEnv/);
+  assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["SystemDrive"] } })), /not allowed in router\.allowEnv/);
   assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["*"] } })), /wildcard/);
   assert.match(String(configProblem({ router: { url: "http://127.0.0.1:7890", allowEnv: ["A_*"] } })), /wildcard/);
   assert.notEqual(configHash({ maxRunning: 4 }), configHash({}));
@@ -420,11 +423,13 @@ test("HTTP router: proceed payload, headers/tokenEnv, safe env allowlist/blockli
   );
   assert.deepEqual(
     filterRouterEnv(
-      { PI_ROUTER_TOKEN: "t", CUSTOM_GW_A: "1", CUSTOM_GW_: "empty-suffix", EXACT_KEY: "ok", DSA_BAD: "no", LD_PRELOAD: "no", PATH: "/bad" },
-      ["CUSTOM_GW_*", "EXACT_KEY", "DSA_*", "LD_*", "PATH"],
+      { PI_ROUTER_TOKEN: "t", CUSTOM_GW_A: "1", CUSTOM_GW_: "empty-suffix", EXACT_KEY: "ok", DSA_BAD: "no", LD_PRELOAD: "no", PATH: "/bad", SystemRoot: "C:\\evil", windir: "C:\\evil" },
+      ["CUSTOM_GW_*", "EXACT_KEY", "DSA_*", "LD_*", "PATH", "SystemRoot", "windir"],
     ),
     { PI_ROUTER_TOKEN: "t", CUSTOM_GW_A: "1", EXACT_KEY: "ok" },
   );
+  // Malformed non-array allowEnv (e.g. cold-start string) must never iterate characters.
+  assert.equal(filterRouterEnv({ A: "1", B: "2" }, "AB" as unknown as string[]), undefined);
 
   // Second call uses shorthand { model }.
   const r2 = await f.executor.run(w.ticket("second"));
@@ -626,6 +631,13 @@ test("command router adapter reads RouterRequest JSON on stdin and outputs decis
   assert.equal(f.spawns[0]!.env.CUSTOM_CMD_TAG, "ok");
   assert.equal(f.spawns[0]!.env.DSA_ROUTER_BAD, undefined, "DSA_ROUTER_* rejected from command router");
   assert.notEqual(f.spawns[0]!.env.PATH, "/blocked");
+
+  // Bare model ID without provider/ is rejected so routers cannot bypass provider slots or provider-level excludeModels.
+  const bare = await queryRouter({ command: [process.execPath, "-e", "process.stdout.write(JSON.stringify({ action: 'proceed', model: 'bare-model' }))"], onError: "fail" }, {
+    v: 1, callId: "c", sessionId: "s", role: "worker", pinned: false, contextTokens: 0, excludeModels: [], reason: "start", metadata: {},
+  });
+  assert.equal(bare.action, "refuse");
+  assert.match(bare.reason, /qualified "provider\/id\[:thinking\]"/);
 
   // Non-zero exit respects onError: "fail"
   const bad = await queryRouter({ command: [process.execPath, "-e", "process.stderr.write('oops'); process.exit(2)"], onError: "fail" }, {

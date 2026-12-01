@@ -66,7 +66,7 @@ export const MAX_ROUTER_RESPONSE_BYTES = 1024 * 1024;
 export const SAFE_ROUTER_ENV_KEY = /^(?:PI_ROUTER_[A-Za-z0-9_]+|OPENAI_BASE_URL|ANTHROPIC_BASE_URL)$/;
 
 /** Environment variables an external router is never allowed to set, even if configured in `router.allowEnv`. */
-export const FORBIDDEN_ROUTER_ENV_KEY = /^(?:DSA_|LD_|DYLD_|PATH$|PATHEXT$|COMSPEC$|SHELL$|HOME$|USERPROFILE$|NODE_OPTIONS$|NODE_PATH$|BASH_ENV$|ENV$|IFS$)/i;
+export const FORBIDDEN_ROUTER_ENV_KEY = /^(?:DSA_|LD_|DYLD_|PATH$|PATHEXT$|COMSPEC$|SYSTEMROOT$|WINDIR$|SYSTEMDRIVE$|SHELL$|HOME$|USERPROFILE$|NODE_OPTIONS$|NODE_PATH$|BASH_ENV$|ENV$|IFS$)/i;
 
 const VALID_ENV_EXACT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const VALID_ENV_PREFIX = /^[A-Za-z_][A-Za-z0-9_]+_\*$/;
@@ -85,14 +85,14 @@ export function routerAllowEnvEntryProblem(entry: unknown): string | undefined {
 }
 
 function matchesAllowEnv(key: string, allowEnv?: readonly string[]): boolean {
-  if (!allowEnv?.length) return false;
+  if (!Array.isArray(allowEnv) || !allowEnv.length) return false;
   for (const pattern of allowEnv) {
     if (typeof pattern !== "string") continue;
     if (pattern.endsWith("*")) {
       if (!VALID_ENV_PREFIX.test(pattern)) continue;
       const prefix = pattern.slice(0, -1);
       if (key.startsWith(prefix) && key.length > prefix.length) return true;
-    } else if (key === pattern) {
+    } else if (VALID_ENV_EXACT.test(pattern) && key === pattern) {
       return true;
     }
   }
@@ -180,6 +180,9 @@ function validateProceed(modelText: unknown, rawEnv: unknown, reason: unknown, r
   let parsed: Model;
   try { parsed = plainModel(parseModel(modelText)); }
   catch (error) { return onRouterError(cfg, `router returned invalid model ${JSON.stringify(modelText)}: ${error instanceof Error ? error.message : String(error)}`); }
+  if (!parsed.provider || !parsed.id) {
+    return onRouterError(cfg, `router must return a qualified "provider/id[:thinking]" model, got ${JSON.stringify(modelText)}`);
+  }
   const effective = effectiveProceedModel(parsed, opts);
   if (modelExcluded(effective, req.excludeModels)) {
     return { action: "refuse", reason: `model-unavailable: router selected excluded model ${formatModelText(effective)}` };
@@ -345,6 +348,7 @@ async function queryCommand(cfg: RouterConfig, req: RouterRequest, signal?: Abor
         if (process.platform === "win32") {
           try {
             const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
+            killer.on("error", () => { try { child.kill("SIGKILL"); } catch { /* already gone */ } });
             killer.unref();
           } catch {
             try { child.kill("SIGKILL"); } catch { /* already gone */ }
