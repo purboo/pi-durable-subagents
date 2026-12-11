@@ -8,7 +8,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { frameLine, hasJournalSnapshot, readJournalSnapshot } from "../../../src/kernel/journal.ts";
-import { applyReaderLedger, emptyReaderLedger, readerHold, readerLedger } from "../../../src/orchestrator/reader-ledger.ts";
+import { applyReaderLedger, emptyReaderLedger, readerHold, readerLedger, readerLedgerCheckpointPath } from "../../../src/orchestrator/reader-ledger.ts";
 import { ledgerIndex, holdOf, ownWorkflows, runningOrchestrator, slotsView } from "../../../src/orchestrator/snapshot.ts";
 import { workflows, unfinishedWorkflow } from "../../../src/agent/main/snapshots.ts";
 import { orchLedger } from "../../../src/paths.ts";
@@ -162,4 +162,35 @@ test("A4 settings in effect are the last recorded ones, a rejection keeps them, 
   assert.deepEqual(settingsOf(state, given), { providers: { p: { slots: 1 } } });
   assert.equal(state.rejected?.error, "bad");
   assert.deepEqual(holdings(state).map(h => h.exec), ["x"], "a release by another execution frees nothing");
+});
+
+test("readerLedger checkpoint resumes incrementally on cold start and falls back when corrupt or replaced", async t => {
+  const home = await mkdtemp(join(tmpdir(), "reader-cp-")); t.after(() => rm(home, { recursive: true, force: true }));
+  const path = orchLedger(home);
+  // Build a ledger > 64 KB so checkpoint persistence triggers.
+  const entries: Entry[] = [];
+  for (let i = 1; i <= 900; i++) {
+    entries.push({ seq: i, ts: i, type: "created", wid: `W${String(i).padStart(4, "0")}`, rid: `R${i}`, origin: "main:s" });
+  }
+  fs.writeFileSync(path, entries.map(e => frameLine(JSON.stringify(e))).join(""));
+  const first = readerLedger(home);
+  assert.equal(first.seen, 900);
+  assert.equal(fs.existsSync(readerLedgerCheckpointPath(home)), true, "checkpoint written once ledger crosses threshold");
+  let seq = 0;
+  const rlUrl = new URL("../../../src/orchestrator/reader-ledger.ts", import.meta.url).href;
+  const coldRead = async () => {
+    const mod = await import(`${rlUrl}?cold=${++seq}`);
+    const r = mod.readerLedger(home);
+    return { seen: r.seen, created: r.state.created.size, hasLast: r.state.created.has("W0901") };
+  };
+  assert.deepEqual(await coldRead(), { seen: 900, created: 900, hasLast: false });
+  // Append one new entry: cold start should load checkpoint and fold only the new suffix.
+  fs.appendFileSync(path, frameLine(JSON.stringify({ seq: 901, ts: 901, type: "created", wid: "W0901", rid: "R901", origin: "main:s" })));
+  assert.deepEqual(await coldRead(), { seen: 901, created: 901, hasLast: true });
+  // Corrupt checkpoint: falls back to full fold cleanly.
+  fs.writeFileSync(readerLedgerCheckpointPath(home), "bad-checkpoint");
+  assert.deepEqual(await coldRead(), { seen: 901, created: 901, hasLast: true });
+  // Replaced ledger with fewer entries: prefix mark fails and full fold runs.
+  fs.writeFileSync(path, frameLine(JSON.stringify({ seq: 1, ts: 1, type: "created", wid: "W0001", rid: "R1", origin: "main:s" })));
+  assert.deepEqual(await coldRead(), { seen: 1, created: 1, hasLast: false });
 });

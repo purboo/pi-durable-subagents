@@ -11,7 +11,7 @@ import { OsLock } from "../../../src/platform/lock.ts";
 import { journalPath, orchInbox, orchLedger, orchLock } from "../../../src/paths.ts";
 import { scanInbox } from "../../../src/kernel/mailbox.ts";
 import { JT } from "../../../src/types.ts";
-import { unfinishedWorkflow } from "../../../src/agent/main/snapshots.ts";
+import { finishedJournalsPath, unfinishedWorkflow } from "../../../src/agent/main/snapshots.ts";
 import { ACTIVITY_CHANNEL, BACKGROUND_REPORT_AFTER, BackgroundFailures, registerMain } from "../../../src/agent/main.ts";
 import { LOCK_TIMEOUT } from "../../../src/platform/lock.ts";
 
@@ -246,4 +246,26 @@ test("F4: a running command retired by revise, the new revision done, then a dra
   await append(orchLedger(b), "drain", { origin: B });
   assert.equal(unfinishedWorkflow(b), false, "retired: not a reason to start an orchestrator");
   assert.equal(await pendingWork(b), false);
+});
+
+test("finished-journals cache persists across cold starts and invalidates when a workflow appends or is corrupted", async () => {
+  const home = fresh();
+  await create(home, "W01", A, { done: true });
+  await create(home, "W02", B, { done: true });
+  assert.equal(unfinishedWorkflow(home), false);
+  assert.equal(existsSync(finishedJournalsPath(home)), true, "persists finished journal identities");
+  let seq = 0;
+  const snapUrl = new URL("../../../src/agent/main/snapshots.ts", import.meta.url).href;
+  const coldUnfinished = async () => (await import(`${snapUrl}?cold=${++seq}`)).unfinishedWorkflow(home) as boolean;
+  // Cold start loads finished-journals.json and decides without decoding journals again.
+  assert.equal(await coldUnfinished(), false);
+  // Appending a follow-up generation changes file size and invalidates the cached identity.
+  const j = await openJournal(journalPath(home, "W01"));
+  await j.append("generation", { pos: 0, key: "k", gen: 2, spec: { agent: "worker", task: "more" } });
+  await j.close();
+  assert.equal(await coldUnfinished(), true);
+  // Corrupt cache falls back cleanly to scanning journals.
+  writeFileSync(finishedJournalsPath(home), "{not-valid-json");
+  await append(journalPath(home, "W01"), JT.sealed, { call: "W01@1/k@2", result: { key: "k", gen: 2, status: "ok", ok: true, output: "" } });
+  assert.equal(await coldUnfinished(), false);
 });

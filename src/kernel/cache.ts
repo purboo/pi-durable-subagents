@@ -11,6 +11,28 @@ export function readCache(path: string): Record<string, unknown> | undefined {
     return checksum === crc32(Buffer.from(JSON.stringify(record))) ? record : undefined;
   } catch { return undefined; }
 }
+/** Read a framed binary cache written by writeBinaryCache (`<8-hex-crc>\n<payload>`), or undefined if absent/corrupt. */
+export function readBinaryCache(path: string): Buffer | undefined {
+  try {
+    const raw = readFileSync(path);
+    if (raw.length < 9 || raw[8] !== 10) return undefined;
+    const payload = raw.subarray(9);
+    return raw.subarray(0, 8).toString("ascii") === crc32(payload) ? payload : undefined;
+  } catch { return undefined; }
+}
+/** Atomically publish a framed binary cache; if `authority` is supplied and gone, skip/clean up. */
+export function writeBinaryCache(path: string, payload: Uint8Array, authority?: string): void {
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    if (authority && !existsSync(authority)) return;
+    mkdirSync(dirname(path), { recursive: true });
+    const header = Buffer.from(`${crc32(payload)}\n`, "ascii");
+    writeFileSync(tmp, Buffer.concat([header, payload]), { flag: "wx" });
+    replacePathSync(tmp, path);
+    if (authority && !existsSync(authority)) rmSync(path, { force: true });
+  } catch { /* A cache failure only costs another read. */ }
+  finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
+}
 /** A disappeared journal means pruning won: neither an in-flight reader nor another window recreates its cache. */
 export function writeCache(path: string, record: object, journal: string): void {
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;

@@ -1,7 +1,10 @@
 // Pi-side ledger state: only projections used by readers, never decoded ledger history or run bodies.
+import { join } from "node:path";
+import * as v8 from "node:v8";
+import { readBinaryCache, writeBinaryCache } from "../kernel/cache.ts";
 import { fileIdentityKey } from "../kernel/fsx.ts";
-import { forgetJournalSnapshot, readJournalFold, type JournalFold } from "../kernel/journal.ts";
-import { orchLedger, journalPath } from "../paths.ts";
+import { forgetJournalSnapshot, journalPrefixMark, matchesPrefixMark, readJournalFold, type JournalFold, type JournalPrefixMark } from "../kernel/journal.ts";
+import { cacheDir, orchLedger, journalPath } from "../paths.ts";
 import { JT, type Entry, type Request, type RunBody } from "../types.ts";
 import { LEDGER_ENTRY_TYPES, applyLedger, emptyLedger, type LedgerState } from "./ledger.ts";
 import { labelsOf } from "../events/derive.ts";
@@ -94,6 +97,45 @@ export function readerHold(ix: ReaderLedger, wid: string, origin?: string): Drai
   return last?.type === "drain" && (!created || created.seq < last.seq) ? last : undefined;
 }
 const readers = new Map<string, JournalFold<ReaderLedger>>();
+const savedCheckpoints = new Map<string, { dev: string; ino: string; length: number }>();
+const READER_LEDGER_CHECKPOINT_VERSION = 1;
+const CHECKPOINT_MIN_BYTES = 64 * 1024;
+const CHECKPOINT_STRIDE_BYTES = 256 * 1024;
+interface ReaderLedgerCheckpoint { v: number; home: string; mark: JournalPrefixMark; state: ReaderLedger }
+export const readerLedgerCheckpointPath = (home: string) => join(cacheDir(home), "reader-ledger.bin");
+function isReaderLedger(value: unknown): value is ReaderLedger {
+  const ix = value as Partial<ReaderLedger> | undefined;
+  return !!ix && ix.created instanceof Map && ix.origins instanceof Map && ix.intents instanceof Map &&
+    ix.revisions instanceof Map && ix.pruned instanceof Set && ix.labels instanceof Map && ix.runLabels instanceof Map &&
+    ix.sessions instanceof Map && ix.runSessions instanceof Map && ix.byWid instanceof Map && ix.byOrigin instanceof Map &&
+    ix.createdRids instanceof Map && ix.decisions instanceof Map && ix.resolutions instanceof Map &&
+    ix.sendNotes instanceof Map && ix.wakeRuns instanceof Map && ix.wakeByTo instanceof Map &&
+    !!ix.state && ix.state.held instanceof Map && ix.state.writers instanceof Map && ix.state.observed instanceof Set &&
+    ix.state.skips instanceof Map && ix.state.exhausted instanceof Map;
+}
+function loadReaderLedgerCheckpoint(home: string, path: string): JournalFold<ReaderLedger> | undefined {
+  const payload = readBinaryCache(readerLedgerCheckpointPath(home));
+  if (!payload) return undefined;
+  try {
+    const cp = v8.deserialize(payload) as Partial<ReaderLedgerCheckpoint> | undefined;
+    if (!cp || cp.v !== READER_LEDGER_CHECKPOINT_VERSION || cp.home !== home || !cp.mark || !isReaderLedger(cp.state)) return undefined;
+    if (!matchesPrefixMark(path, cp.mark)) return undefined;
+    savedCheckpoints.set(path, { dev: cp.mark.dev, ino: cp.mark.ino, length: cp.mark.length });
+    return { dev: cp.mark.dev, ino: cp.mark.ino, size: cp.mark.length, length: cp.mark.length, seen: cp.mark.seen, state: cp.state };
+  } catch { return undefined; }
+}
+function saveReaderLedgerCheckpoint(home: string, path: string, record: JournalFold<ReaderLedger>): void {
+  if (record.length < CHECKPOINT_MIN_BYTES || record.seen < 1) return;
+  const prev = savedCheckpoints.get(path);
+  if (prev && prev.dev === record.dev && prev.ino === record.ino && record.length - prev.length < CHECKPOINT_STRIDE_BYTES) return;
+  const mark = journalPrefixMark(path, record.length, record.seen);
+  if (!mark || mark.dev !== record.dev || mark.ino !== record.ino) return;
+  try {
+    const payload = v8.serialize({ v: READER_LEDGER_CHECKPOINT_VERSION, home, mark, state: record.state } satisfies ReaderLedgerCheckpoint);
+    writeBinaryCache(readerLedgerCheckpointPath(home), payload, path);
+    savedCheckpoints.set(path, { dev: mark.dev, ino: mark.ino, length: mark.length });
+  } catch { /* A cache failure only costs a full fold next start. */ }
+}
 // Canonical writer JSON: these are exactly the types that affect reader projections or applyLedger below.
 const needles = [...new Set([...READER_ENTRY_TYPES.filter(type => type !== 'request' && type !== JT.admitted),
   ...LEDGER_ENTRY_TYPES.filter(type => !discardedLedgerTypes.includes(type))])].map(type => `"type":${JSON.stringify(type)}`);
@@ -103,10 +145,12 @@ export function readerLedger(home: string): JournalFold<ReaderLedger> {
   const path = orchLedger(home);
   // Drop any raw snapshot loaded by another read path in this process. This reader never creates one itself.
   forgetJournalSnapshot(path);
+  const prior = readers.get(path) ?? loadReaderLedgerCheckpoint(home, path);
   try {
-    const record = readJournalFold(path, readers.get(path), emptyReaderLedger, applyReaderLedger, { needles });
-    if (record) { record.state.state.seen = record.seen; readers.set(path, record); return record; }
+    const record = readJournalFold(path, prior, emptyReaderLedger, applyReaderLedger, { needles });
+    if (record) { record.state.state.seen = record.seen; readers.set(path, record); saveReaderLedgerCheckpoint(home, path, record); return record; }
     readers.delete(path);
+    savedCheckpoints.delete(path);
     return { dev: "0", ino: "0", size: 0, length: 0, seen: 0, state: emptyReaderLedger() };
   } catch (error) { readers.delete(path); throw error; } // a partial fold is never retried as an accepted prefix
 }

@@ -2,11 +2,13 @@ import { closeSync, openSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { liveCommandCalls } from "../../orchestrator/executor/command.ts";
-import { statIdentitySync, type FileId } from "../../kernel/fsx.ts";
+import { COMMAND_INTENT, COMMAND_WITHDRAWN, liveCommandCalls } from "../../orchestrator/executor/command.ts";
+import { readCache, writeCache } from "../../kernel/cache.ts";
+import { isFileId, isFileSize, statIdentitySync, type FileId } from "../../kernel/fsx.ts";
 import { forgetJournalSnapshot, journalAppends, readJournalFold, readJournalSnapshot, readJournalUncached, type JournalFold } from "../../kernel/journal.ts";
-import { journalPath } from "../../paths.ts";
+import { cacheDir, journalPath } from "../../paths.ts";
 import { CT, JT, askText, type AttentionItem, type Entry } from "../../types.ts";
+import { readSettled } from "../../orchestrator/settled.ts";
 import { openGeneration, readerWorkflowListing, releaseLoadedSettledJournals, releaseSettledJournals, SETTLED_RECHECK_MS, unresolvedAttention, workflowDigest, workflowDigestChecked, type WorkflowDigest } from "../../orchestrator/snapshot.ts";
 import { readerHold, readerLedgerIdentity } from "../../orchestrator/reader-ledger.ts";
 
@@ -86,18 +88,97 @@ export function workflows(home: string, origin?: string, fresh = false): MainWor
 export { openGeneration };
 /** Whether one journal is unfinished, by file identity: a journal that has not changed is not read again. */
 const decided = new Map<string, { dev: FileId; ino: FileId; size: number; unfinished: boolean }>();
-function unfinishedJournal(path: string, known?: { dev: FileId; ino: FileId; size: number; entries: readonly Entry[] }): boolean {
+const FINISHED_JOURNALS_VERSION = 1;
+type FinishedEntry = [dev: FileId, ino: FileId, size: number];
+interface FinishedJournalsCache { v: number; home: string; entries: Record<string, FinishedEntry> }
+export const finishedJournalsPath = (home: string) => join(cacheDir(home), "finished-journals.json");
+const finishedByHome = new Map<string, Map<string, FinishedEntry>>();
+const UNFINISHED_NEEDLES = [`"type":${JSON.stringify(JT.done)}`, `"type":"generation"`, `"type":${JSON.stringify(JT.sealed)}`];
+const COMMAND_NEEDLES = [`"type":${JSON.stringify(COMMAND_INTENT)}`, `"type":${JSON.stringify(COMMAND_WITHDRAWN)}`, `"type":${JSON.stringify(JT.sealed)}`, `"type":"retired"`];
+function loadFinishedJournals(home: string): Map<string, FinishedEntry> {
+  const key = `${home}\0${cacheDir(home)}`;
+  const existing = finishedByHome.get(key);
+  if (existing) return existing;
+  const map = new Map<string, FinishedEntry>();
+  const cached = readCache(finishedJournalsPath(home)) as Partial<FinishedJournalsCache> | undefined;
+  if (cached?.v === FINISHED_JOURNALS_VERSION && cached.home === home && cached.entries && typeof cached.entries === "object") {
+    for (const [wid, tuple] of Object.entries(cached.entries)) {
+      if (Array.isArray(tuple) && tuple.length === 3 && isFileId(tuple[0]) && isFileId(tuple[1]) && isFileSize(tuple[2])) {
+        map.set(wid, [tuple[0], tuple[1], tuple[2]]);
+      }
+    }
+  }
+  finishedByHome.set(key, map);
+  return map;
+}
+function saveFinishedJournals(home: string, map: Map<string, FinishedEntry>): void {
+  const entries: Record<string, FinishedEntry> = Object.create(null);
+  for (const [wid, tuple] of map) entries[wid] = tuple;
+  writeCache(finishedJournalsPath(home), { v: FINISHED_JOURNALS_VERSION, home, entries } satisfies FinishedJournalsCache, join(home, "w"));
+}
+function foldUnfinished(path: string): { dev: FileId; ino: FileId; size: number; length: number; unfinished: boolean } | undefined {
+  const record = readJournalFold(path, undefined, () => ({ done: false, generations: [] as string[], sealed: new Set<string>() }), (state, e) => {
+    if (e.type === JT.done) state.done = true;
+    else if (e.type === "generation") state.generations.push(`/${String(e.key)}@${String(e.gen)}`);
+    else if (e.type === JT.sealed) {
+      const call = String(e.call);
+      for (let i = call.indexOf("/"); i >= 0; i = call.indexOf("/", i + 1)) state.sealed.add(call.slice(i));
+    }
+  }, { needles: UNFINISHED_NEEDLES });
+  if (!record) return undefined;
+  const unfinished = !record.state.done || record.state.generations.some(g => !record.state.sealed.has(g));
+  return { dev: record.dev, ino: record.ino, size: record.size, length: record.length, unfinished };
+}
+function foldStartedCommand(path: string): { dev: FileId; ino: FileId; size: number; running: boolean } | undefined {
+  const record = readJournalFold(path, undefined, () => ({ latest: new Map<string, string>(), withdrawn: new Set<string>(), ended: new Set<string>() }), (state, e) => {
+    if (e.type === COMMAND_INTENT) { state.latest.set(String(e.call), String(e.id)); state.withdrawn.delete(String(e.id)); }
+    else if (e.type === COMMAND_WITHDRAWN) state.withdrawn.add(String(e.id));
+    else if (e.type === JT.sealed || e.type === "retired") state.ended.add(String(e.call));
+  }, { needles: COMMAND_NEEDLES });
+  if (!record) return undefined;
+  let running = false;
+  for (const [call, id] of record.state.latest) if (!record.state.ended.has(call) && !record.state.withdrawn.has(id)) { running = true; break; }
+  return { dev: record.dev, ino: record.ino, size: record.size, running };
+}
+function unfinishedJournal(home: string, wid: string, path: string, finished: Map<string, FinishedEntry>, dirty: { value: boolean },
+  known?: { dev: FileId; ino: FileId; size: number; entries: readonly Entry[] }): boolean {
   let stat;
   try { stat = statIdentitySync(path); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; decided.delete(path); return true; } // no done yet
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; decided.delete(path); if (finished.delete(wid)) dirty.value = true; return true; } // no done yet
   const hit = decided.get(path);
   if (hit && hit.dev === stat.dev && hit.ino === stat.ino && hit.size === stat.size) return hit.unfinished;
+  const cached = finished.get(wid);
+  if (cached && cached[0] === stat.dev && cached[1] === stat.ino && cached[2] === stat.size) {
+    decided.set(path, { dev: stat.dev, ino: stat.ino, size: stat.size, unfinished: false });
+    return false;
+  }
+  if (!known) {
+    const settled = readSettled(home, wid);
+    if (settled && settled.journal.dev === stat.dev && settled.journal.ino === stat.ino && settled.journal.size === stat.size) {
+      decided.set(path, { dev: stat.dev, ino: stat.ino, size: stat.size, unfinished: false });
+      finished.set(wid, [stat.dev, stat.ino, stat.size]);
+      dirty.value = true;
+      return false;
+    }
+  }
   // Read without keeping the entries in the shared journal cache: a pi process scans every workflow only when no
   // orchestrator runs, and keeping every journal of the machine cost it hundreds of MB.
-  const read = known ?? readJournalUncached(path);
-  if (!read) { decided.delete(path); return true; }
-  const unfinished = !read.entries.some(e => e.type === JT.done) || openGeneration(read.entries);
-  decided.set(path, { dev: read.dev, ino: read.ino, size: read.size, unfinished });
+  if (known) {
+    const unfinished = !known.entries.some(e => e.type === JT.done) || openGeneration(known.entries);
+    decided.set(path, { dev: known.dev, ino: known.ino, size: known.size, unfinished });
+    if (unfinished) { if (finished.delete(wid)) dirty.value = true; }
+    return unfinished;
+  }
+  const folded = foldUnfinished(path);
+  if (!folded) { decided.delete(path); if (finished.delete(wid)) dirty.value = true; return true; }
+  const unfinished = folded.unfinished;
+  decided.set(path, { dev: folded.dev, ino: folded.ino, size: folded.size, unfinished });
+  if (!unfinished && folded.length === folded.size) {
+    finished.set(wid, [folded.dev, folded.ino, folded.size]);
+    dirty.value = true;
+  } else if (finished.delete(wid)) {
+    dirty.value = true;
+  }
   return unfinished;
 }
 /** R3, F4: Whether a journal has a live command attempt (liveCommandCalls: an intent not withdrawn, of a call neither
@@ -111,12 +192,16 @@ function startedCommand(path: string, known?: { dev: FileId; ino: FileId; size: 
   if (!stat.stats.isFile()) { commanded.delete(path); return false; } // unreadable held work stays held
   const hit = commanded.get(path);
   if (hit && hit.dev === stat.dev && hit.ino === stat.ino && hit.size === stat.size) return hit.running;
-  let read = known;
-  try { read ??= readJournalUncached(path); } catch { commanded.delete(path); return false; }
-  if (!read) { commanded.delete(path); return false; }
-  const running = liveCommandCalls(read.entries).length > 0;
-  commanded.set(path, { dev: read.dev, ino: read.ino, size: read.size, running });
-  return running;
+  if (known) {
+    const running = liveCommandCalls(known.entries).length > 0;
+    commanded.set(path, { dev: known.dev, ino: known.ino, size: known.size, running });
+    return running;
+  }
+  let folded: ReturnType<typeof foldStartedCommand>;
+  try { folded = foldStartedCommand(path); } catch { commanded.delete(path); return false; }
+  if (!folded) { commanded.delete(path); return false; }
+  commanded.set(path, { dev: folded.dev, ino: folded.ino, size: folded.size, running: folded.running });
+  return folded.running;
 }
 /** P1: Workflow-side pending work shared by every starter: a workflow without JT.done or with an unsealed generation,
  *  unless a drain (stop-all) holds it: held work waits for an explicit resume, which starts the orchestrator itself.
@@ -126,19 +211,34 @@ function startedCommand(path: string, known?: { dev: FileId; ino: FileId; size: 
 export function unfinishedWorkflow(home: string, fresh = false): boolean {
   const { record, names } = readerWorkflowListing(home, fresh), ix = record.state, { created, pruned } = ix;
   const ids = [...new Set([...[...created.keys()].map(String), ...names].filter(wid => !pruned.has(wid)))].sort().reverse();
+  const finished = loadFinishedJournals(home), dirty = { value: false };
   for (const wid of ids) {
     const path = journalPath(home, wid);
     // The hold rule is the one workflows() applies: the ledger's `created` names the origin a drain may hold; only for
     // a wid the ledger has no `created` for is the journal read first, for a `created` entry of its own.
     const known = created.get(wid);
-    if (known && readerHold(ix, wid, known.origin as string | undefined)) { if (startedCommand(path)) return true; continue; }
+    if (known && readerHold(ix, wid, known.origin as string | undefined)) {
+      if (startedCommand(path)) { if (dirty.value) saveFinishedJournals(home, finished); return true; }
+      continue;
+    }
     let read: ReturnType<typeof readJournalUncached>;
     if (!known) {
       read = readJournalUncached(path);
-      if (readerHold(ix, wid, read?.entries.find(e => e.type === JT.created)?.origin as string | undefined)) { if (startedCommand(path, read)) return true; continue; }
+      if (readerHold(ix, wid, read?.entries.find(e => e.type === JT.created)?.origin as string | undefined)) {
+        if (startedCommand(path, read)) { if (dirty.value) saveFinishedJournals(home, finished); return true; }
+        continue;
+      }
     }
-    if (unfinishedJournal(path, read)) return true;
+    if (unfinishedJournal(home, wid, path, finished, dirty, read)) {
+      if (dirty.value) saveFinishedJournals(home, finished);
+      return true;
+    }
   }
+  if (finished.size > ids.length) {
+    const active = new Set(ids);
+    for (const wid of finished.keys()) if (!active.has(wid)) { finished.delete(wid); dirty.value = true; }
+  }
+  if (dirty.value) saveFinishedJournals(home, finished);
   return false;
 }
 

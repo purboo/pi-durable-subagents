@@ -240,6 +240,9 @@ export async function openFoldedJournal(path: string, apply: (entry: Entry, offs
 /** What a lazy open checks a journal against: its file identity and size, how many entries it has, and its last
  *  framed line (`tail`: its CRC-32, `tailLength`: its bytes with the newline). */
 export interface JournalExpectation { dev: FileId; ino: FileId; size: number; count: number; tail: string; tailLength: number }
+/** What a persisted fold checkpoint checks a journal prefix against: same file identity, length <= current size,
+ *  entry count at `length`, and the exact last framed line ending at `length`. */
+export interface JournalPrefixMark { dev: FileId; ino: FileId; length: number; seen: number; tail: string; tailLength: number }
 /** The expectation a journal handle meets now (its committed bytes, read back from the file), for a later lazy open;
  *  undefined when the file has no complete entry or does not end at the committed length. */
 export function journalExpectation(journal: JournalHandle): JournalExpectation | undefined {
@@ -255,6 +258,41 @@ export function journalExpectation(journal: JournalHandle): JournalExpectation |
     if (json === undefined || (JSON.parse(json) as Entry).seq !== count) return undefined;
     return { dev, ino, size, count, tail: crc32(tail), tailLength: tail.length };
   } catch { return undefined; } finally { closeSync(fd); }
+}
+/** Capture a prefix mark ending at byte `length` (`seen` committed entries) of `path`. */
+export function journalPrefixMark(path: string, length: number, seen: number): JournalPrefixMark | undefined {
+  if (!isFileSize(length) || length < 10 || !Number.isSafeInteger(seen) || seen < 1) return undefined;
+  let fd: number;
+  try { fd = openSync(path, 'r'); } catch { return undefined; }
+  try {
+    const { dev, ino, size } = fstatIdentitySync(fd);
+    if (size < length) return undefined;
+    const tail = lastLine(fd, length);
+    if (!tail) return undefined;
+    const json = unframeLine(tail.subarray(0, tail.length - 1));
+    if (json === undefined || (JSON.parse(json) as Entry).seq !== seen) return undefined;
+    return { dev, ino, length, seen, tail: crc32(tail), tailLength: tail.length };
+  } catch { return undefined; } finally { closeSync(fd); }
+}
+/** Verify that `path` still begins with the exact committed prefix described by `mark` (and may have grown since). */
+export function matchesPrefixMark(path: string, mark: JournalPrefixMark): boolean {
+  if (!mark || !isFileId(mark.dev) || !isFileId(mark.ino) || !isFileSize(mark.length) || mark.length < 10 ||
+      !Number.isSafeInteger(mark.seen) || mark.seen < 1 || !Number.isSafeInteger(mark.tailLength) ||
+      mark.tailLength < 10 || mark.tailLength > mark.length || typeof mark.tail !== 'string') return false;
+  let fd: number;
+  try { fd = openSync(path, 'r'); } catch { return false; }
+  try {
+    const { dev, ino, size } = fstatIdentitySync(fd);
+    if (dev !== mark.dev || ino !== mark.ino || size < mark.length) return false;
+    const tail = Buffer.alloc(mark.tailLength);
+    for (let read = 0; read < tail.length;) { const n = readSync(fd, tail, read, tail.length - read, mark.length - tail.length + read); if (!n) return false; read += n; }
+    if (tail[tail.length - 1] !== 10 || tail.indexOf(10) !== tail.length - 1 || crc32(tail) !== mark.tail) return false;
+    if (mark.length > tail.length) {
+      const before = Buffer.alloc(1);
+      if (readSync(fd, before, 0, 1, mark.length - tail.length - 1) !== 1 || before[0] !== 10) return false;
+    }
+    return true;
+  } catch { return false; } finally { closeSync(fd); }
 }
 /** The last line of the file (with its newline), when the file ends with one. Reads from the end in chunks. */
 function lastLine(fd: number, size: number): Buffer | undefined {
