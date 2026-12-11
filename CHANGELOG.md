@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.1
+
+- **Fast cold-start recovery & ledger checkpoints**:
+  - Persist finished workflow journal identities in a rebuildable CRC-checked cache (`cache/finished-journals.json`) and reuse existing `cache/settled/<wid>.json` records during `unfinishedWorkflow()` so cold-start `pi` sessions verify thousands of completed workflows via `stat` without re-decoding every journal.
+  - Replace full journal decode + recursive `Object.freeze` on cache misses in `unfinishedWorkflow()` and `startedCommand()` with needle-filtered `readJournalFold` passes.
+  - Persist a rebuildable binary checkpoint (`cache/reader-ledger.bin`, CRC-checked and prefix-verified against `orchestrator.jsonl` identity and tail line) so cold starts resume `readerLedger()` incrementally from the appended suffix instead of folding the entire orchestrator ledger from byte 0.
+
 ## 1.8.0
 
 - **Optional external model router hook (#14)**: Configure `router` in `config.json` (`url` HTTP endpoint or local `command` executable) to delegate model selection, waiting, and capacity decisions to an external router without coupling `pi-durable-subagents` to any specific router service:
