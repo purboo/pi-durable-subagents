@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.8.2
+
+- **Prevent post-error zombie journal writes & lock release races (#15, #16)**:
+  - Run every teardown step in `Engine.close()` independently (`statsWritten`, `waiting.stop`, `queue`, `evaluator.close`, `executor.shutdown`, `events.close`, `store.close`) and close all workflow journals with `Promise.allSettled` in `Store.close()` so a failing evaluator fence never skips executor shutdown or journal closure before the OS lock is released.
+  - Decouple `watcher.stop()` and `engine.close()` in `main.ts`, preserve `orch.close()` errors on clean exits, and call `process.exit(1)` on fatal daemon errors so no stray timers or handles can continue appending after releasing the lock.
+- **Open-handle pre-write verification & path-bearing `JournalCorrupt` (#15, #16)**:
+  - Export `JournalCorrupt` (`Journal corruption at byte <byte>: <path>`) across all journal readers, incremental `readJournalRecord` (fixing incremental byte offsets), `readJournalFold`, and `journalEntryAt` (including invalid JSON on CRC-valid frames).
+  - Verify `statHandleIdentity` (`dev/ino/size`) before every positional write even when the file descriptor stayed open, permanently poisoning stale handles so concurrent writers fail immediately instead of corrupting the file.
+- **Per-workflow corrupt journal quarantine (#15, #16)**:
+  - When `Store.materialize()` encounters a corrupt workflow journal, rename it aside as `journal.jsonl.corrupt-<ms>` (using sharing-retry `replacePath`), atomically publish a terminal `failed` replacement journal (preserving the highest `revise-intent` revision, completing interrupted two-rename quarantines on restart, and surviving missing pins/staging caches across restarts), reset the event pump watermark so `workflow-done` is emitted cleanly, and record orphaned agent executions and `writer:true` command attempts as durable `quarantine-exec` entries so slots, writer locks, `settled`, and `prune` stay guarded until containment proves process exit.
+
 ## 1.8.1
 
 - **Fast cold-start recovery & ledger checkpoints**:
