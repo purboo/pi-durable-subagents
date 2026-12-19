@@ -87,8 +87,14 @@ export class EventPump implements EventSink {
       if (opened.corrupt) console.error(`durable-subagents: ${opened.corrupt}; a new event log (epoch ${opened.log.epoch}) starts`);
       this.log = opened.log; this.backfilled = opened.created;
       // A source the store no longer has was pruned: its journal is gone and it is never derived again.
-      // A workflow quarantined during this recovery has a new replacement journal starting at seq 1: reset its watermark.
-      for (const [source, seq] of opened.marks) if (source === "orch" || (this.options.store.workflows.has(source) && !this.options.store.quarantined?.has(source))) this.marks.set(source, seq);
+      // A workflow quarantined during this recovery (or in an earlier run that crashed before events.open logged its
+      // terminal event) has a replacement journal starting at seq 1: reset its watermark so workflow-done is emitted.
+      const missingQuarantinedDone = (wid: string) => {
+        const wf = this.options.store.workflows.get(wid);
+        if (!wf || wf.journal.loaded === false) return false;
+        return !opened.doneWids.has(wid) && committed(wf.journal).some(e => e.type === JT.done && e.quarantined === true);
+      };
+      for (const [source, seq] of opened.marks) if (source === "orch" || (this.options.store.workflows.has(source) && !this.options.store.quarantined?.has(source) && !missingQuarantinedDone(source))) this.marks.set(source, seq);
       await this.compact();
       for (const wid of this.options.store.workflows.keys()) this.dirty.add(wid);
       await this.pass().catch(() => {}); // logged; retried in the background

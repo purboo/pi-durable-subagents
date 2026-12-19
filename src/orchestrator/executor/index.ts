@@ -2636,7 +2636,7 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
       const quarantinedExecs = entriesOf(journal, "quarantine-exec");
       for (const e of quarantinedExecs) {
         const exec = String(e.exec), call = String(e.call);
-        if (!has(journal, JT.fenced, exec) && await fence(journal, exec, { call })) await release(exec);
+        if (await fence(journal, exec, { call })) await release(exec);
       }
       for (const call of new Set(quarantinedExecs.map(e => String(e.call)))) {
         await releaseQuarantinedWriter(journal, call);

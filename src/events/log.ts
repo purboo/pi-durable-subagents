@@ -80,10 +80,10 @@ export function scanLines(fd: number, from: number, to: number, visit: (line: Bu
 }
 
 /** What a full scan of a log file finds. `end` = length of its valid prefix (a torn tail starts there). */
-interface Scan { epoch: string; dropped: number; head: number; marks: Map<string, number>; end: number; records: number; events: number }
+interface Scan { epoch: string; dropped: number; head: number; marks: Map<string, number>; doneWids: Set<string>; end: number; records: number; events: number }
 function scanFile(fd: number, size: number): Scan {
   let header: Extract<LogRecord, { k: "log" }> | undefined, head = 0, bad: number | undefined, records = 0, events = 0;
-  const marks = new Map<string, number>();
+  const marks = new Map<string, number>(), doneWids = new Set<string>();
   const end = scanLines(fd, 0, size, (line, start) => {
     if (bad !== undefined) throw new LogCorrupt(`event log corrupt at byte ${bad}`);
     const r = parseRecord(line);
@@ -93,11 +93,11 @@ function scanFile(fd: number, size: number): Scan {
     const p = position(r);
     if (p < head || (r.k === "ev" && p === head && events)) throw new LogCorrupt(`event log out of order at byte ${start}`);
     head = p; records++;
-    if (r.k === "ev") events++;
+    if (r.k === "ev") { events++; if (r.e.type === "workflow-done" && typeof r.e.wid === "string") doneWids.add(r.e.wid); }
     if (r.k === "mark") for (const [source, seq] of Object.entries(r.src)) if (typeof seq === "number") marks.set(source, seq);
   });
   if (!header) throw new LogCorrupt("event log has no header");
-  return { epoch: header.epoch, dropped: header.dropped, head: Math.max(head, header.dropped), marks, end: bad ?? end, records, events };
+  return { epoch: header.epoch, dropped: header.dropped, head: Math.max(head, header.dropped), marks, doneWids, end: bad ?? end, records, events };
 }
 
 /** The writer. Appends, compaction and close are serialized; an append resolves only after fsync. */
@@ -125,7 +125,7 @@ export class EventLog {
   get broken(): boolean { return this.failed !== undefined; }
   /** Open the log at orchestrator start: repair a torn tail, skip the head ahead (durably), or create a new log (new
    *  epoch) when it is missing or corrupt; `created` tells the caller to derive everything still on disk (backfill). */
-  static async open(path: string): Promise<{ log: EventLog; created: boolean; marks: Map<string, number>; corrupt?: string }> {
+  static async open(path: string): Promise<{ log: EventLog; created: boolean; marks: Map<string, number>; doneWids: Set<string>; corrupt?: string }> {
     // A compaction that crashed before its rename left its temp file (single writer: none is in progress now).
     const base = basename(path), stale = (name: string) => name.startsWith(base) && /^\.[0-9a-f]{8}\.tmp$/.test(name.slice(base.length));
     for (const name of await readdir(dirname(path)).catch(() => [] as string[])) if (stale(name)) await rm(join(dirname(path), name), { force: true });
@@ -147,7 +147,7 @@ export class EventLog {
       const epoch = randomBytes(8).toString("hex"), text = frameLine(JSON.stringify({ k: "log", v: 1, epoch, dropped: 0 }));
       await replace(path, async file => { await file.writeFile(text); });
       const file = await open(path, "r+");
-      return { log: new EventLog(path, file, { epoch, dropped: 0, head: 0, end: Buffer.byteLength(text), records: 0, events: 0 }), created: true, marks: new Map(), ...(corrupt ? { corrupt } : {}) };
+      return { log: new EventLog(path, file, { epoch, dropped: 0, head: 0, end: Buffer.byteLength(text), records: 0, events: 0 }), created: true, marks: new Map(), doneWids: new Set(), ...(corrupt ? { corrupt } : {}) };
     }
     // A read/write handle (not append mode): Windows append handles cannot truncate a torn tail, and every append writes
     // at an explicit position anyway.
@@ -160,7 +160,7 @@ export class EventLog {
     try { await log.write(frameLine(JSON.stringify({ k: "head", seq: log.head + EVENT_SEQ_SKIP })), log.head + EVENT_SEQ_SKIP); }
     catch (error) { await log.file.close().catch(() => {}); throw error; }
     log.head += EVENT_SEQ_SKIP; log.redundant++;
-    return { log, created: false, marks: scan.marks };
+    return { log, created: false, marks: scan.marks, doneWids: scan.doneWids };
   }
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.queue.then(() => { if (this.failed) throw this.failed; return fn(); });

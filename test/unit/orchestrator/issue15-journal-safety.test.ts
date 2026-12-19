@@ -455,3 +455,111 @@ test('quarantine resets event pump watermark for workflow-done and survives miss
   const pageAfter = readPage(eventsLog(home), 0, 100);
   assert.equal(pageAfter?.events.filter(e => e.wid === wid && e.type === 'workflow-done').length, 1, 'subsequent restarts do not duplicate workflow-done');
 });
+
+test('quarantine-exec releases slot after crash between fenced and release, and blocks prune on non-timeout fence error', async t => {
+  const home = await tempHome(t), project = join(home, 'project');
+  await mkdir(join(project, '.pi/agents'), { recursive: true });
+  await writeFile(join(project, '.pi/agents/test.md'), '---\nname: test\ndescription: Test\n---\nSynthetic.');
+  const discovery = { home, agentDir: join(home, 'config'), globalNpmRoot: null };
+  const evaluator: EvaluatorTransport = { async start() {}, send() {}, async close() {} };
+  t.mock.method(console, 'error', () => {});
+
+  // Case 1: fenced already committed in replacement journal, but crash occurred before release(exec) in orch ledger.
+  const wid1 = '01RELCRASH0000000000000000';
+  const exec1 = `${wid1}@1/a@1#1.1`;
+  // Case 2: non-timeout fence failure ("process table unavailable") leaves quarantine-exec unfenced without fence-failed.
+  const wid2 = '01NOPRUNE00000000000000000';
+  const exec2 = `${wid2}@1/b@1#1.1`;
+
+  const orch = await openJournal(orchLedger(home));
+  for (const [wid, rid, exec] of [[wid1, 'r1', exec1], [wid2, 'r2', exec2]] as const) {
+    await orch.append('create-intent', {
+      rid, wid, origin: 'main:s1', cwd: project,
+      pins: { source: 'emit("x")', args: null, agents: [], inputs: {} },
+    });
+    await orch.append(JT.created, { rid, wid, origin: 'main:s1' });
+    await orch.append('hold', { pool: 'memory', slot: 0, exec });
+  }
+  await orch.close();
+
+  await mkdir(workflowDir(home, wid1), { recursive: true });
+  await writeFile(
+    journalPath(home, wid1),
+    framed(1, 'wf-created', { rid: 'r1', origin: 'main:s1', cwd: project, revision: 1 }) +
+    framed(2, 'quarantine-exec', { call: `${wid1}@1/a@1`, exec: exec1 }) +
+    framed(3, JT.done, { status: 'failed', error: 'corrupt', quarantined: true }) +
+    framed(4, JT.fenced, { exec: exec1 }),
+  );
+
+  await mkdir(workflowDir(home, wid2), { recursive: true });
+  await writeFile(
+    journalPath(home, wid2),
+    framed(1, 'wf-created', { rid: 'r2', origin: 'main:s1', cwd: project, revision: 1 }) +
+    framed(2, 'quarantine-exec', { call: `${wid2}@1/b@1`, exec: exec2 }) +
+    framed(3, JT.done, { status: 'failed', error: 'corrupt', quarantined: true }),
+  );
+
+  const containment: Containment = {
+    spawn: async () => { throw new Error('unused'); },
+    scan: async () => new Map(),
+    fence: async (exec: string) => { if (exec === exec2) throw new Error('process table unavailable'); },
+  } as unknown as Containment;
+
+  const orch2 = await openJournal(orchLedger(home));
+  const engine = new Engine({ home, config: {}, orch: orch2 }, createExecutor({ home, config: {}, orch: orch2 }, { containment }), { evaluator, discovery });
+  await engine.recover();
+
+  // Case 1: slot for already-fenced exec1 was released during recovery.
+  const state = foldLedger(emptyLedger(), readJournalSnapshot(orchLedger(home)));
+  assert.equal(holdings(state).filter(h => h.exec === exec1).length, 0, 'slot for already-fenced quarantine-exec must be released');
+  assert.equal(holdings(state).filter(h => h.exec === exec2).length, 1, 'slot for unfenced exec2 stays held');
+
+  // Case 2: prune refuses to delete wid2 while exec2 is still unfenced (even without a fence-failed entry).
+  const wf2 = (engine as unknown as { store: { workflows: Map<string, unknown> } }).store.workflows.get(wid2)!;
+  const reason = (engine as unknown as { unprunable(wf: unknown): string | undefined }).unprunable(wf2);
+  assert.equal(reason, 'open-generation', 'unprunable must reject workflow with unfenced quarantine-exec');
+
+  await engine.close();
+  await orch2.close();
+});
+
+test('event pump emits workflow-done even if crash happened after quarantine publish with equal watermark', async t => {
+  const home = await tempHome(t), project = join(home, 'project');
+  await mkdir(join(project, '.pi/agents'), { recursive: true });
+  await writeFile(join(project, '.pi/agents/test.md'), '---\nname: test\ndescription: Test\n---\nSynthetic.');
+  const discovery = { home, agentDir: join(home, 'config'), globalNpmRoot: null };
+  const evaluator: EvaluatorTransport = { async start() {}, send() {}, async close() {} };
+  const wid = '01EQMARK000000000000000000';
+
+  const orch = await openJournal(orchLedger(home));
+  await orch.append('create-intent', {
+    rid: 'r-eq', wid, origin: 'main:s1', cwd: project,
+    pins: { source: 'emit("x")', args: null, agents: [], inputs: {} },
+  });
+  await orch.append(JT.created, { rid: 'r-eq', wid, origin: 'main:s1' });
+  await orch.close();
+
+  // Simulate: previous run already published the 2-entry replacement journal, then crashed before events.open() ran,
+  // while events.jsonl still had watermark=2 from before corruption and NO workflow-done event.
+  const openedLog = await EventLog.open(eventsLog(home));
+  await openedLog.log.append([], new Map([[wid, 2], ['orch', 2]]));
+  await openedLog.log.close();
+
+  await mkdir(workflowDir(home, wid), { recursive: true });
+  await writeFile(
+    journalPath(home, wid),
+    framed(1, 'wf-created', { rid: 'r-eq', origin: 'main:s1', cwd: project, revision: 1 }) +
+    framed(2, JT.done, { status: 'failed', error: 'Journal corruption at byte 10', quarantined: true }),
+  );
+
+  const orch2 = await openJournal(orchLedger(home));
+  const engine = new Engine({ home, config: {}, orch: orch2 }, createExecutor({ home, config: {}, orch: orch2 }, { containment: noopContainment() }), { evaluator, discovery });
+  await engine.recover();
+  await engine.close();
+  await orch2.close();
+
+  const page = readPage(eventsLog(home), 0, 100);
+  const doneEvents = page?.events.filter(e => e.wid === wid && e.type === 'workflow-done') ?? [];
+  assert.equal(doneEvents.length, 1, 'event pump must emit workflow-done when quarantined replacement journal matches old watermark');
+  assert.equal((doneEvents[0] as { status?: string })?.status, 'failed');
+});
