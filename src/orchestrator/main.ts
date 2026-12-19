@@ -38,6 +38,7 @@ export async function main(options: MainOptions = {}): Promise<{ restart?: true 
   if (!lock) return {};
   let engine: Engine | undefined, ledgers: Ledgers | undefined, watcher: ReturnType<typeof watchConfig> | undefined;
   let exit: ExitReason = { reason: 'error', error: 'ended before its loop' };
+  let failed = false;
   try {
     let config = options.config, stamp: string | undefined;
     if (!config) {
@@ -86,14 +87,17 @@ export async function main(options: MainOptions = {}): Promise<{ restart?: true 
       : options.signal?.aborted ? { reason: 'signal', ...(typeof reason === 'string' ? { signal: reason } : {}) } : { reason: 'idle' };
     return engine.restartRequested ? { restart: true } : {};
   } catch (error) {
+    failed = true;
     exit = { reason: 'error', error: String(error).slice(0, 300) };
     throw error;
   } finally {
-    try { await watcher?.stop(); await engine?.close(); }
-    finally {
-      try { await ledgers?.orch.append('orchestrator-exit', { pid: process.pid, ...exit }).catch(() => {}); await ledgers?.orch.close(); }
-      finally { await lock.release(); }
-    }
+    let closeError: unknown;
+    try { await watcher?.stop(); } catch (error) { closeError ??= error; }
+    try { await engine?.close(); } catch (error) { closeError ??= error; }
+    if (closeError && !failed) exit = { reason: 'error', error: String(closeError).slice(0, 300) };
+    try { await ledgers?.orch.append('orchestrator-exit', { pid: process.pid, ...exit }).catch(() => {}); await ledgers?.orch.close().catch(() => {}); }
+    finally { await lock.release(); }
+    if (closeError && !failed) throw closeError;
   }
 }
 
@@ -108,5 +112,5 @@ if (process.argv[1] && realpathSync(resolve(process.argv[1])) === fileURLToPath(
     // Restart: the successor runs this same entry, which an update replaced in place; any pi session or CLI would start
     // it too (whoever takes the lock first wins, the others exit at once).
     if (restart) await launchOrchestrator(process.argv[1]!, process.env, { home: dsaHome() });
-  }).catch(error => { console.error(error); process.exitCode = 1; });
+  }).catch(error => { console.error(error); process.exit(1); });
 }

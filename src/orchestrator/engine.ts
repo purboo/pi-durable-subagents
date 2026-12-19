@@ -1131,9 +1131,21 @@ export class Engine {
     return value;
   }
   private unfinishedAt?: { key: string; value: boolean };
-  /** A1, A2: Retire asynchronous producers before closing their journals. */
+  /** A1, A2: Retire asynchronous producers before closing their journals. One failing teardown step (e.g. a stuck
+   *  evaluator fence) must never skip shutting down the executor or closing open workflow journals before lock release. */
   async close(): Promise<void> {
-    this.closed = true; this.watcher?.close(); clearInterval(this.poll); clearInterval(this.publishing); await this.statsWritten;
-    await this.waiting?.stop(); await this.queue; await this.evaluator.close(); await this.executor.shutdown(); await this.events.close(); await this.store.close();
+    this.closed = true; this.watcher?.close(); clearInterval(this.poll); clearInterval(this.publishing);
+    const errors: unknown[] = [];
+    const step = async (fn: () => Promise<unknown> | undefined) => {
+      try { await fn(); } catch (error) { errors.push(error); }
+    };
+    await step(() => this.statsWritten);
+    await step(() => this.waiting?.stop());
+    await step(() => this.queue);
+    await step(() => this.evaluator.close());
+    await step(() => this.executor.shutdown());
+    await step(() => this.events.close());
+    await step(() => this.store.close());
+    if (errors.length) throw errors[0];
   }
 }

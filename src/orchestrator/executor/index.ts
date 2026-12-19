@@ -2613,6 +2613,23 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
         // F1: an exec whose fence fails stays unfenced and holding; its call parks until a sweep retires it.
         const exec = String(e.exec); if (await fence(journal, exec)) await release(exec);
       }
+      // If a workflow's journal was quarantined as corrupt, its old `exec` entries are gone from the replacement journal:
+      // fence by tag and release any orphaned slot/writer holds for this wid in the orchestrator ledger so they never leak.
+      if (journal.entries().some(e => e.type === JT.done && e.quarantined === true)) {
+        const prefix = `${wid}@`;
+        const orphanedExecs = [...new Set(holdings().map(h => String(h.exec)).filter(exec => exec.startsWith(prefix)))];
+        for (const exec of orphanedExecs) {
+          try { await containment.fence(exec, []); await release(exec); }
+          catch (error) { console.error(`durable-subagents: fencing orphaned execution ${exec} of quarantined workflow ${wid} failed: ${String(error)}`); }
+        }
+        const orphanedWriters = [...folded().writers.entries()].filter(([, owner]) => owner.call.startsWith(prefix));
+        if (orphanedWriters.length) {
+          await serial(async () => {
+            for (const [root, owner] of orphanedWriters) await orch.append("writer-release", { root, call: owner.call, ended: true });
+          });
+          wake();
+        }
+      }
       // Writers that waited before the restart keep their order while their calls come back.
       const waits = entriesOf(journal, "writer-wait");
       if (waits.length) for (const e of [...waits, ...entriesOf(journal, "writer-acquired"), ...entriesOf(journal, JT.sealed), ...entriesOf(journal, "retired")].sort((x, y) => x.seq - y.seq)) {
