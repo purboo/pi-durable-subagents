@@ -5,7 +5,7 @@
 // revised {rid,revision,snapshot} commit publications; old pins remain immutable.
 // pruned {rid,wid,endedAt,bytes} (written by the engine) is decisive: the wid is gone, its create-intent and
 // created entries stay for identity (A1), and recovery finishes removing w/<wid> and its staging dirs.
-import { lstat, open, readdir, readFile, rename, stat, rm } from 'node:fs/promises';
+import { lstat, open, readdir, readFile, stat, rm } from 'node:fs/promises';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, extname, join, relative } from 'node:path';
@@ -14,6 +14,7 @@ import { parseFrontmatter } from '../compat/frontmatter.ts';
 import { compileFanout } from '../compat/fanout.ts';
 import { contentHash, ulid } from '../kernel/ids.ts';
 import { forgetJournalSnapshot, frameLine, JournalCorrupt, openJournal, openLazyJournal, syncDirectory } from '../kernel/journal.ts';
+import { emptyLedger, foldLedger, holdings } from './ledger.ts';
 import { readSettled, settledPath, type SettledFacts } from './settled.ts';
 import { publishFile } from '../kernel/mailbox.ts';
 import { replacePath } from '../kernel/fsx.ts';
@@ -186,6 +187,8 @@ export async function diskUsage(path: string): Promise<number> {
 /** A1, P11: Own shared workflow handles and reconcile create intents after a crash. */
 export class Store {
   readonly workflows = new Map<string, Workflow>();
+  /** Workflows whose journal was quarantined during this recovery (event pump resets their watermark). */
+  readonly quarantined = new Set<string>();
   /** Called after each append to a workflow journal (the event pump derives from it). */
   appended?: (wid: string) => void;
   private ledgers: Ledgers;
@@ -520,11 +523,17 @@ export class Store {
     if (existing) return existing;
     if (this.pruned().has(wid)) throw new Error(`Workflow ${wid} was pruned`);
     const path = journalPath(this.ledgers.home, wid);
+    const fallbackPins = (): PinnedFiles => ({
+      pins: { source: '', args: null, agents: [], inputs: {} }, scriptPath: join(pinnedDir(this.ledgers.home, wid), 'script.js'), inputs: {},
+    });
     // A settled workflow (settled.ts) whose journal is still what its record describes opens without decoding it.
     const settled = readSettled(this.ledgers.home, wid), lazy = settled && await openLazyJournal(path, settled.journal);
     if (settled && lazy) {
       try {
-        const current = settled.revised ?? intent, files = await this.pinnedFiles(wid, settled.revision, current, false);
+        const current = settled.revised ?? intent;
+        const files = settled.done?.quarantined === true
+          ? await this.pinnedFiles(wid, settled.revision, current, false).catch(fallbackPins)
+          : await this.pinnedFiles(wid, settled.revision, current, false);
         const facts: SettledFacts = { revision: settled.revision, ...(settled.revised ? { revised: settled.revised } : {}), done: settled.done, resumed: settled.resumed, quiet: settled.quiet, calls: settled.calls, sweep: settled.sweep };
         const wf: Workflow = { wid, revision: settled.revision, origin: intent.origin as string, cwd: intent.cwd as string, journal: lazy, ...files, settled: facts, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
         this.releasePins(wf);
@@ -536,16 +545,24 @@ export class Store {
       } catch (error) { this.workflows.delete(wid); this.unverified.delete(wid); await lazy.close(); throw error; }
     }
     // A new workflow publishes its pins before its journal exists (a failed publication leaves no journal).
+    // If a prior quarantine moved journal.jsonl aside as journal.jsonl.corrupt-* and crashed before publishing the
+    // replacement journal, finish the quarantine instead of treating the workflow as fresh and re-running it.
     const fresh = await stat(path).then(() => false, error => { if (error.code === 'ENOENT') return true; throw error; });
-    const first = fresh ? await this.pinnedFiles(wid, 1, intent) : undefined;
+    const interruptedAside = fresh ? await this.existingCorruptAside(path) : undefined;
+    const first = fresh && !interruptedAside ? await this.pinnedFiles(wid, 1, intent) : undefined;
     let journal: JournalHandle;
     let quarantined = false;
-    try {
-      journal = await openJournal(path);
-    } catch (error) {
-      if (!(error instanceof JournalCorrupt)) throw error;
-      journal = await this.quarantineJournal(intent, path, error);
+    if (interruptedAside) {
+      journal = await this.quarantineJournal(intent, path, undefined, interruptedAside);
       quarantined = true;
+    } else {
+      try {
+        journal = await openJournal(path);
+      } catch (error) {
+        if (!(error instanceof JournalCorrupt)) throw error;
+        journal = await this.quarantineJournal(intent, path, error);
+        quarantined = true;
+      }
     }
     let wf: Workflow;
     try {
@@ -553,14 +570,10 @@ export class Store {
       const revision = revised ? Number(revised.revision) : 1, current = revised ?? intent;
       // terminalEntry over the whole journal: a `revised` after the last done supersedes it, as in the revision's view.
       const ended = !first && entries.length > 0 && terminalEntry(entries) !== undefined;
-      let files: PinnedFiles;
-      if (quarantined) {
-        files = await this.pinnedFiles(wid, revision, current, false).catch(() => ({
-          pins: { source: '', args: null, agents: [], inputs: {} }, scriptPath: join(pinnedDir(this.ledgers.home, wid), 'script.js'), inputs: {},
-        }));
-      } else {
-        files = first ?? (ended ? await this.pinnedFiles(wid, revision, current, false) : await this.pinnedFiles(wid, 1, intent));
-      }
+      const isQuarantined = quarantined || entries.some(e => e.type === JT.done && e.quarantined === true);
+      const files = isQuarantined
+        ? await this.pinnedFiles(wid, revision, current, false).catch(fallbackPins)
+        : first ?? (ended ? await this.pinnedFiles(wid, revision, current, false) : await this.pinnedFiles(wid, 1, intent));
       wf = { wid, revision: ended ? revision : 1, origin: intent.origin as string, cwd: intent.cwd as string, journal, ...files, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
       if (ended) { this.releasePins(wf); this.unverified.set(wid, current); }
     } catch (error) { await journal.close(); throw error; }
@@ -573,14 +586,32 @@ export class Store {
     if (!this.index().created.has(String(intent.rid))) await this.ledgers.orch.append(JT.created, { rid: intent.rid, wid, origin: intent.origin });
     return wf;
   }
+  /** Find an existing `journal.jsonl.corrupt-*` left by a quarantine that crashed before replacing `path`. */
+  private async existingCorruptAside(path: string): Promise<string | undefined> {
+    const dir = dirname(path), prefix = `${basename(path)}.corrupt-`;
+    const names = await readdir(dir).catch(error => { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[]; throw error; });
+    const hit = names.filter(name => name.startsWith(prefix)).sort().at(-1);
+    return hit ? join(dir, hit) : undefined;
+  }
   /** Quarantine a corrupt workflow journal aside (preserving it as `journal.jsonl.corrupt-<ms>`) and replace it with
    *  an atomic terminal `failed` journal so one damaged workflow never crash-loops the whole host orchestrator. */
-  private async quarantineJournal(intent: Entry, path: string, error: JournalCorrupt): Promise<JournalHandle> {
+  private async quarantineJournal(intent: Entry, path: string, error?: JournalCorrupt, existingAside?: string): Promise<JournalHandle> {
     const wid = intent.wid as string, dir = dirname(path), now = Date.now();
-    const baseAside = `${path}.corrupt-${now}`;
-    const aside = existsSync(baseAside) ? `${baseAside}-${ulid().slice(-6)}` : baseAside;
-    const reason = `${error.message}; quarantined as ${aside}`;
-    const lastRevise = this.ledgers.orch.entries()
+    const aside = existingAside ?? (() => {
+      const baseAside = `${path}.corrupt-${now}`;
+      return existsSync(baseAside) ? `${baseAside}-${ulid().slice(-6)}` : baseAside;
+    })();
+    const reason = error ? `${error.message}; quarantined as ${aside}` : `Journal corruption detected during earlier recovery; quarantined as ${aside}`;
+    const orchEntries = this.ledgers.orch.entries();
+    const ledgerState = foldLedger(emptyLedger(), orchEntries);
+    const prefix = `${wid}@`;
+    const orphanedExecs = [...new Set(holdings(ledgerState).map(h => String(h.exec)).filter(exec => exec.startsWith(prefix)))];
+    const coveredCalls = new Set(orphanedExecs.map(exec => {
+      const cut = exec.lastIndexOf('#');
+      return cut > 0 ? exec.slice(0, cut) : exec;
+    }));
+    const orphanedWriterCalls = [...new Set([...ledgerState.writers.values()].map(w => w.call).filter(call => call.startsWith(prefix) && !coveredCalls.has(call)))];
+    const lastRevise = orchEntries
       .filter(e => e.type === 'revise-intent' && String(e.wid) === wid)
       .reduce<Entry | undefined>((best, e) => (!best || Number(e.revision) > Number(best.revision) ? e : best), undefined);
     const lines: string[] = [];
@@ -590,6 +621,16 @@ export class Store {
     };
     push('wf-created', { rid: intent.rid, origin: intent.origin, cwd: intent.cwd, revision: 1,
       ...(intent.name !== undefined ? { name: intent.name } : {}), ...(intent.wake ? { wake: intent.wake } : {}) });
+    // Record every orphaned execution and writer-holding call durably so recovery and sweep keep their slots and writer
+    // locks held until containment proves their processes have exited.
+    for (const exec of orphanedExecs) {
+      const cut = exec.lastIndexOf('#');
+      push('quarantine-exec', { call: cut > 0 ? exec.slice(0, cut) : exec, exec });
+    }
+    for (const call of orphanedWriterCalls) {
+      push('quarantine-exec', { call, exec: `command:${call}#1` });
+      push('quarantine-exec', { call, exec: `command:${call}#2` });
+    }
     if (lastRevise && Number(lastRevise.revision) > 1) {
       push('revised', {
         rid: lastRevise.rid,
@@ -603,13 +644,14 @@ export class Store {
     const f = await open(temp, 'wx', 0o600);
     try { await f.writeFile(lines.join('')); await f.sync(); } finally { await f.close(); }
     try {
-      await rename(path, aside);
+      if (!existingAside) await replacePath(path, aside);
       await replacePath(temp, path);
       await syncDirectory(dir);
     } catch (replaceError) {
       await rm(temp, { force: true }).catch(() => {});
       throw replaceError;
     }
+    this.quarantined.add(wid);
     forgetJournalSnapshot(path);
     await rm(settledPath(this.ledgers.home, wid), { force: true });
     await rm(join(digestDir(this.ledgers.home), `${wid}.json`), { force: true });

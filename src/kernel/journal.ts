@@ -228,7 +228,8 @@ export function journalEntryAt(path: string, offset: number): Entry {
     }
     const json = unframeLine(Buffer.concat(chunks));
     if (json === undefined) throw new JournalCorrupt(path, offset);
-    return JSON.parse(json) as Entry;
+    try { return JSON.parse(json) as Entry; }
+    catch (cause) { throw new JournalCorrupt(path, offset, { cause }); }
   } finally { closeSync(fd); }
 }
 

@@ -95,7 +95,10 @@ export async function main(options: MainOptions = {}): Promise<{ restart?: true 
     try { await watcher?.stop(); } catch (error) { closeError ??= error; }
     try { await engine?.close(); } catch (error) { closeError ??= error; }
     if (closeError && !failed) exit = { reason: 'error', error: String(closeError).slice(0, 300) };
-    try { await ledgers?.orch.append('orchestrator-exit', { pid: process.pid, ...exit }).catch(() => {}); await ledgers?.orch.close().catch(() => {}); }
+    try {
+      await ledgers?.orch.append('orchestrator-exit', { pid: process.pid, ...exit }).catch(() => {});
+      try { await ledgers?.orch.close(); } catch (error) { closeError ??= error; }
+    }
     finally { await lock.release(); }
     if (closeError && !failed) throw closeError;
   }

@@ -56,6 +56,8 @@ export function settledFacts(wf: Workflow, recovered: (call: string) => boolean)
   for (const e of log) if (e.type === JT.exec) {
     const call = String(e.call); calls.add(call);
     if (!fenced.has(String(e.exec))) return `unfenced:${String(e.exec)}`;
+  } else if (e.type === "quarantine-exec") {
+    if (!fenced.has(String(e.exec))) return `unfenced:${String(e.exec)}`;
   }
   // A command call with an attempt and no seal may still run: the next start adopts it.
   for (const call of unsealedCommandCalls(log)) return `live:${call}`;
@@ -97,7 +99,7 @@ export function settledFacts(wf: Workflow, recovered: (call: string) => boolean)
   if (!attention.has(`finished:${wf.wid}\0${log.filter(e => e.type === JT.done).length}`)) return "finished-attention";
   if (liveWaitCalls(foldWaits(wf.wid, log)).length) return "waits";
   const revised = log.findLast(e => e.type === "revised");
-  return { revision: wf.revision, ...(revised ? { revised } : {}), done: { seq: done.seq, ts: done.ts, type: done.type, status: done.status } as Entry, resumed: log.filter(e => e.type === "resumed" && e.rid !== undefined).map(e => String(e.rid)),
+  return { revision: wf.revision, ...(revised ? { revised } : {}), done: { seq: done.seq, ts: done.ts, type: done.type, status: done.status, ...(done.quarantined === true ? { quarantined: true } : {}) } as Entry, resumed: log.filter(e => e.type === "resumed" && e.rid !== undefined).map(e => String(e.rid)),
     quiet: quiet(wf.wid, log), calls: calls.size, sweep: sweepSeed(wf.journal) };
 }
 
