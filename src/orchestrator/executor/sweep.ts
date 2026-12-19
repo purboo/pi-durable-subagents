@@ -116,7 +116,7 @@ export function indexSweep(journal: JournalHandle) {
   const { fenced, retired, failed, gated, tracked, execs, gates } = state, entries = journal.entries();
   while (state.count < entries.length) {
     const e = entries[state.count++]!;
-    if (e.type === JT.exec) execs.push(e);
+    if (e.type === JT.exec || e.type === "quarantine-exec") execs.push(e);
     else if (e.type === "gate-intent") gates.push(e);
     else if (e.type === JT.fenced) {
       // One sequence number per retained tag preserves exec order without retaining the exec or its processes.
@@ -147,8 +147,9 @@ export async function sweepExecutions(journals: Iterable<JournalHandle>, contain
   const targets: { journal: JournalHandle; exec: string; call: string; fenced: boolean; failed: boolean; tracked: ProcInfo[] }[] = [];
   for (const journal of journals) {
     const seed = journal.loaded === false ? hooks.seeded?.(journal) : undefined;
+    const callOfExec = (exec: string) => { const s = exec.startsWith("command:") ? exec.slice(8) : exec; const cut = s.lastIndexOf("#"); return cut > 0 ? s.slice(0, cut) : s; };
     if (seed) {
-      for (const exec of seed) targets.push({ journal, exec, call: exec.slice(0, exec.lastIndexOf("#")), fenced: true, failed: !!hooks.failing?.(exec), tracked: [] });
+      for (const exec of seed) targets.push({ journal, exec, call: callOfExec(exec), fenced: true, failed: !!hooks.failing?.(exec), tracked: [] });
       continue;
     }
     const { fenced, retired, failed, gated, tracked, execs, gates } = indexSweep(journal);
@@ -159,12 +160,12 @@ export async function sweepExecutions(journals: Iterable<JournalHandle>, contain
         targets.push({ journal, exec: id, call: String(e.call), fenced: false, failed: true, tracked: gateJobTracked(e.jobDir, id, tracked.get(id) ?? []) });
     }
     const ordered = [
-      ...execs.map(e => ({ exec: String(e.exec), call: String(e.call), order: e.seq, fenced: false })),
-      ...[...fenced].map(([id, order]) => { const exec = String(id); return { exec, call: exec.slice(0, exec.lastIndexOf("#")), order, fenced: true }; }),
+      ...execs.map(e => ({ exec: String(e.exec), call: String(e.call), order: e.seq, fenced: false, quarantined: e.type === "quarantine-exec" })),
+      ...[...fenced].map(([id, order]) => { const exec = String(id); return { exec, call: callOfExec(exec), order, fenced: true, quarantined: false }; }),
     ].sort((a, b) => a.order - b.order);
     for (const e of ordered) {
       const isFailed = failed.has(e.exec) || !!hooks.failing?.(e.exec);
-      if (e.fenced || retired.has(e.call) || isFailed)
+      if (e.fenced || retired.has(e.call) || isFailed || e.quarantined)
         targets.push({ journal, exec: e.exec, call: e.call, fenced: e.fenced, failed: isFailed, tracked: e.fenced ? [] : tracked.get(e.exec) ?? [] });
     }
   }
@@ -173,7 +174,7 @@ export async function sweepExecutions(journals: Iterable<JournalHandle>, contain
   for (const t of targets) {
     if (t.fenced && !live.get(t.exec)?.length) { if (t.failed) await hooks.fenced?.(t.journal, t.exec, t.call, true); continue; }
     try {
-      if (t.exec.startsWith("gate:")) await containment.fence(t.exec, t.tracked);
+      if (t.exec.startsWith("gate:") || t.exec.startsWith("command:")) await containment.fence(t.exec, t.tracked);
       else await fenceAgent(containment, t.journal, t.exec, t.tracked);
     }
     catch (error) { await hooks.failed?.(t.journal, t.exec, t.call, error); continue; }

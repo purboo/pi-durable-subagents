@@ -14,7 +14,7 @@ import { EventLog } from "./log.ts";
 import { EVENT_RETENTION_MS, EVENT_SEQ_SKIP, type EventDraft, type EventSink } from "./types.ts";
 
 /** What the pump reads of the orchestrator's store: its unpruned workflows and a hook called after their appends. */
-export interface PumpStore { workflows: ReadonlyMap<string, { journal: JournalHandle; settled?: { quiet: boolean } }>; appended?: (wid: string) => void }
+export interface PumpStore { workflows: ReadonlyMap<string, { journal: JournalHandle; settled?: { quiet: boolean } }>; quarantined?: ReadonlySet<string>; appended?: (wid: string) => void }
 export interface PumpOptions {
   home: string;
   orch: JournalHandle;
@@ -87,7 +87,14 @@ export class EventPump implements EventSink {
       if (opened.corrupt) console.error(`durable-subagents: ${opened.corrupt}; a new event log (epoch ${opened.log.epoch}) starts`);
       this.log = opened.log; this.backfilled = opened.created;
       // A source the store no longer has was pruned: its journal is gone and it is never derived again.
-      for (const [source, seq] of opened.marks) if (source === "orch" || this.options.store.workflows.has(source)) this.marks.set(source, seq);
+      // A workflow quarantined during this recovery (or in an earlier run that crashed before events.open logged its
+      // terminal event) has a replacement journal starting at seq 1: reset its watermark so workflow-done is emitted.
+      const missingQuarantinedDone = (wid: string) => {
+        const wf = this.options.store.workflows.get(wid);
+        if (!wf || wf.journal.loaded === false) return false;
+        return !opened.doneWids.has(wid) && committed(wf.journal).some(e => e.type === JT.done && e.quarantined === true);
+      };
+      for (const [source, seq] of opened.marks) if (source === "orch" || (this.options.store.workflows.has(source) && !this.options.store.quarantined?.has(source) && !missingQuarantinedDone(source))) this.marks.set(source, seq);
       await this.compact();
       for (const wid of this.options.store.workflows.keys()) this.dirty.add(wid);
       await this.pass().catch(() => {}); // logged; retried in the background
@@ -223,11 +230,13 @@ export class EventPump implements EventSink {
       for (const wid of dirty) {
         const wf = this.options.store.workflows.get(wid);
         if (!wf) continue;
-        const start = this.marks.get(wid) ?? 0;
-        // A journal not decoded (a settled workflow) is decoded only when it has entries not derived yet.
-        if (wf.journal.loaded === false && (wf.journal.count?.() ?? Infinity) <= start) continue;
+        let start = this.marks.get(wid) ?? 0;
+        // A journal not decoded (a settled workflow) is decoded only when it has entries not derived yet (or shrunk after replacement).
+        const count = wf.journal.count?.();
+        if (wf.journal.loaded === false && count !== undefined && count === start) continue;
         const entries = committed(wf.journal);
-        if (entries.length <= start) continue;
+        if (entries.length < start) start = 0;
+        else if (entries.length === start) continue;
         const id = this.identity(wid);
         for (let i = start; i < entries.length; i++) await add(wid, i, deriveEntry(wid, entries, i, orch, id));
         next.set(wid, entries.length);

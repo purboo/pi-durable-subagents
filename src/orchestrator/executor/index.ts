@@ -381,13 +381,17 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
   }
   /** P22, F1: Fence an execution; false when its processes did not provably exit. With `park` the call instead waits,
    *  unsealed and without a new execution, until a sweep proves retirement (suspend/shutdown still interrupt it). */
-  async function fence(journal: JournalHandle, exec: string, opts: { child?: Spawned; park?: Active } = {}): Promise<boolean> {
+  async function fence(journal: JournalHandle, exec: string, opts: { child?: Spawned; park?: Active; call?: string } = {}): Promise<boolean> {
     opts.child?.stdin.end();
     if (has(journal, JT.fenced, exec)) return true;
     if (!failing.has(exec)) {
       let retired = false;
-      try { await fenceAgent(containment, journal, exec, tracked(journal, exec), opts.child); retired = true; }
-      catch (error) { await fenceFailed(journal, exec, callOf(exec), error); }
+      try {
+        if (exec.startsWith("command:")) await containment.fence(exec, []);
+        else await fenceAgent(containment, journal, exec, tracked(journal, exec), opts.child);
+        retired = true;
+      }
+      catch (error) { await fenceFailed(journal, exec, opts.call ?? callOf(exec), error); }
       if (retired) { await fenceSucceeded(journal, exec); return true; }
     }
     if (!opts.park) return false;
@@ -429,11 +433,22 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
     });
   }
   /** P23, F1: A sweep proved an exec retired: commit the fence, free its slots and resume or settle its call. */
+  async function releaseQuarantinedWriter(journal: JournalHandle, call: string) {
+    const own = entriesOf(journal, "quarantine-exec").filter(e => String(e.call) === call);
+    if (!own.length || !own.every(e => has(journal, JT.fenced, String(e.exec)))) return;
+    const writers = [...folded().writers.entries()].filter(([, owner]) => owner.call === call);
+    if (!writers.length) return;
+    await serial(async () => {
+      for (const [root, owner] of writers) await orch.append("writer-release", { root, call: owner.call, ended: true });
+    });
+    wake();
+  }
   async function swept(journal: JournalHandle, exec: string, call: string, wasFenced: boolean) {
     if (exec.startsWith("gate:")) { failing.delete(exec); await serial(() => gateRetired(journal, exec)); return; }
     await fenceSucceeded(journal, exec);
     if (wasFenced) return;
     await release(exec);
+    if (entriesOf(journal, "quarantine-exec").some(e => String(e.call) === call)) await releaseQuarantinedWriter(journal, call);
     const a = active.get(call);
     if (a) { a.wake(); return; }
     if (closed || sealed(journal, call) || current(journal, call) !== exec || !entriesFor(journal, call).some(e => e.type === "stop-intent")) return;
@@ -704,7 +719,10 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
   /** Whether every execution of `call` was fenced: until then its processes may still write. */
   function writerFenced(entries: readonly Entry[], call: string): boolean {
     const fenced = new Set(entries.filter(e => e.type === JT.fenced).map(e => String(e.exec)));
-    return entries.every(e => e.type !== JT.exec || callOf(String(e.exec)) !== call || fenced.has(String(e.exec)));
+    return entries.every(e =>
+      (e.type !== JT.exec || callOf(String(e.exec)) !== call || fenced.has(String(e.exec))) &&
+      (e.type !== "quarantine-exec" || String(e.call) !== call || fenced.has(String(e.exec)))
+    );
   }
   /** An owner whose call ended (sealed, retired, revised away, its workflow done or pruned) and whose executions were
    *  all fenced no longer holds the lock. */
@@ -2612,6 +2630,16 @@ export default function createExecutor(ledgers: Ledgers, options: { memory?: () 
       for (const e of execs) {
         // F1: an exec whose fence fails stays unfenced and holding; its call parks until a sweep retires it.
         const exec = String(e.exec); if (await fence(journal, exec)) await release(exec);
+      }
+      // Quarantined workflows record every orphaned execution and writer-holding call durably as `quarantine-exec`:
+      // fence through the normal path so timeouts keep slots and writer locks held and let sweep/restart retry.
+      const quarantinedExecs = entriesOf(journal, "quarantine-exec");
+      for (const e of quarantinedExecs) {
+        const exec = String(e.exec), call = String(e.call);
+        if (await fence(journal, exec, { call })) await release(exec);
+      }
+      for (const call of new Set(quarantinedExecs.map(e => String(e.call)))) {
+        await releaseQuarantinedWriter(journal, call);
       }
       // Writers that waited before the restart keep their order while their calls come back.
       const waits = entriesOf(journal, "writer-wait");

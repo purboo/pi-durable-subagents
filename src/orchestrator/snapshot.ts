@@ -636,7 +636,7 @@ export function pendingRecovery(wid: string, entries: readonly Entry[]): boolean
   // Engine.attention repairs completion notices, including on already-ended workflows after a crash.
   if (current.some(e => e.type === JT.done) && !hasAttention(`finished:${wid}`, entries.filter(e => e.type === JT.done).length)) return true;
   for (const e of entries) {
-    if (e.type === JT.exec && !fenced.has(e.exec)) return true;
+    if ((e.type === JT.exec || e.type === "quarantine-exec") && !fenced.has(e.exec)) return true;
     if (e.type === "gate-intent" && !gates.has(e.id)) return true;
     if (e.type === "wt-intent" && (seals.get(e.call)?.result as CallResult | undefined)?.status === "ok" && !cleaned.has(e.call)) return true;
     if (e.type === JT.sealed && (e.result as CallResult | undefined)?.status === "unknown" && !hasAttention(`unknown:${String(e.call)}`)) return true;

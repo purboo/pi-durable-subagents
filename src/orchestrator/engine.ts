@@ -725,7 +725,7 @@ export class Engine {
     }
     const log = wf.journal.entries(), has = (type: string, field: string, value: unknown) => log.some(e => e.type === type && e[field] === value);
     const openGeneration = log.some(e => e.type === 'generation' && !has(JT.sealed, 'call', `${wf.wid}@${e.revision}/${e.key}@${e.gen}`) && !has('retired', 'call', `${wf.wid}@${e.revision}/${e.key}@${e.gen}`));
-    const liveExec = log.some(e => e.type === JT.exec && !has(JT.fenced, 'exec', e.exec) && !has(JT.sealed, 'call', e.call));
+    const liveExec = log.some(e => (e.type === JT.exec && !has(JT.fenced, 'exec', e.exec) && !has(JT.sealed, 'call', e.call)) || (e.type === 'quarantine-exec' && !has(JT.fenced, 'exec', e.exec)));
     if (unsealedCommandCalls(log).length) return 'running-command';
     if (openGeneration || liveExec || this.running.has(wf.wid) || [...this.generations].some(id => id.startsWith(`${wf.wid}@`))) return 'open-generation';
     if (log.some(e => e.type === 'fence-failed' && !log.some(r => r.seq > e.seq && ((r.type === JT.fenced && r.exec === e.exec) || (r.type === 'gate' && r.id === e.exec) ||
@@ -1131,9 +1131,21 @@ export class Engine {
     return value;
   }
   private unfinishedAt?: { key: string; value: boolean };
-  /** A1, A2: Retire asynchronous producers before closing their journals. */
+  /** A1, A2: Retire asynchronous producers before closing their journals. One failing teardown step (e.g. a stuck
+   *  evaluator fence) must never skip shutting down the executor or closing open workflow journals before lock release. */
   async close(): Promise<void> {
-    this.closed = true; this.watcher?.close(); clearInterval(this.poll); clearInterval(this.publishing); await this.statsWritten;
-    await this.waiting?.stop(); await this.queue; await this.evaluator.close(); await this.executor.shutdown(); await this.events.close(); await this.store.close();
+    this.closed = true; this.watcher?.close(); clearInterval(this.poll); clearInterval(this.publishing);
+    const errors: unknown[] = [];
+    const step = async (fn: () => Promise<unknown> | undefined) => {
+      try { await fn(); } catch (error) { errors.push(error); }
+    };
+    await step(() => this.statsWritten);
+    await step(() => this.waiting?.stop());
+    await step(() => this.queue);
+    await step(() => this.evaluator.close());
+    await step(() => this.executor.shutdown());
+    await step(() => this.events.close());
+    await step(() => this.store.close());
+    if (errors.length) throw errors[0];
   }
 }

@@ -37,12 +37,23 @@ export function unframeLine(line: Uint8Array): string | undefined {
   const head = frameHead(line), json = line.subarray(9);
   return head >= 0 && crcValue(json) === head ? Buffer.from(json.buffer, json.byteOffset, json.byteLength).toString() : undefined;
 }
+/** A journal file has a damaged frame, checksum, JSON payload, or sequence number before its tail. */
+export class JournalCorrupt extends Error {
+  override name = 'JournalCorrupt';
+  readonly path: string;
+  readonly byte: number;
+  constructor(path: string, byte: number, options?: ErrorOptions) {
+    super(`Journal corruption at byte ${byte}: ${path}`, options);
+    this.path = path;
+    this.byte = byte;
+  }
+}
 /** Entries are immutable history (A1): freeze them so shared snapshots can be handed out without copying. */
 function freeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) { Object.freeze(value); for (const v of Object.values(value)) freeze(v); }
   return value;
 }
-function decode(bytes: Buffer, prior: readonly Entry[] = []): { entries: Entry[]; length: number } {
+function decode(path: string, bytes: Buffer, prior: readonly Entry[] = [], baseOffset = 0): { entries: Entry[]; length: number } {
   const entries: Entry[] = prior.slice();
   let offset = 0;
   while (offset < bytes.length) {
@@ -55,7 +66,7 @@ function decode(bytes: Buffer, prior: readonly Entry[] = []): { entries: Entry[]
       if (entry.seq !== entries.length + 1 || !Number.isFinite(entry.ts) || typeof entry.type !== 'string') throw new Error('Envelope');
       entries.push(freeze(entry));
     } catch (cause) {
-      if (end !== bytes.length - 1) throw new Error(`Journal corruption at byte ${offset}`, { cause });
+      if (end !== bytes.length - 1) throw new JournalCorrupt(path, baseOffset + offset, { cause });
       break;
     }
     offset = end + 1;
@@ -99,7 +110,7 @@ export function readJournalRecord(path: string): JournalRecord | undefined {
     const from = cached && cached.dev === dev && cached.ino === ino && size > cached.size ? cached.length : 0;
     const bytes = Buffer.alloc(size - from);
     for (let read = 0; read < bytes.length;) { const n = readSync(fd, bytes, read, bytes.length - read, from + read); if (!n) break; read += n; }
-    const decoded = decode(bytes, from ? cached!.entries : []);
+    const decoded = decode(path, bytes, from ? cached!.entries : [], from);
     const entries = Object.freeze(decoded.entries) as readonly Entry[];
     const record = { dev, ino, size, length: from + decoded.length, entries };
     snapshots.set(path, record);
@@ -118,7 +129,7 @@ export function readJournalUncached(path: string): { dev: FileId; ino: FileId; s
     if (cached && cached.dev === dev && cached.ino === ino && cached.size === size) return { dev, ino, size, entries: cached.entries };
     const bytes = Buffer.alloc(size);
     for (let read = 0; read < bytes.length;) { const n = readSync(fd, bytes, read, bytes.length - read, read); if (!n) break; read += n; }
-    return { dev, ino, size, entries: decode(bytes).entries };
+    return { dev, ino, size, entries: decode(path, bytes).entries };
   } finally { closeSync(fd); }
 }
 /** A compact reader's position, with no decoded history. `length` stops before an uncommitted tail. */
@@ -185,7 +196,7 @@ export function readJournalFold<T>(path: string, prior: JournalFold<T> | undefin
             if (entry.seq !== record.seen + 1 || !Number.isFinite(entry.ts) || typeof entry.type !== 'string') throw new Error('Envelope');
           }
         } catch (cause) {
-          if (offset - bytes.length + end !== size - 1) throw new Error(`Journal corruption at byte ${record.length}`, { cause });
+          if (offset - bytes.length + end !== size - 1) throw new JournalCorrupt(path, record.length, { cause });
           return record;
         }
         if (entry) apply(record.state, entry, record.length);
@@ -209,15 +220,16 @@ export function journalEntryAt(path: string, offset: number): Entry {
     const chunks: Buffer[] = [], buffer = Buffer.alloc(4096);
     for (let pos = offset; ;) {
       const n = readSync(fd, buffer, 0, buffer.length, pos);
-      if (!n) throw new Error(`Missing journal entry at byte ${offset}`);
+      if (!n) throw new Error(`Missing journal entry at byte ${offset}: ${path}`);
       const end = buffer.subarray(0, n).indexOf(10);
       chunks.push(Buffer.from(buffer.subarray(0, end < 0 ? n : end)));
       if (end >= 0) break;
       pos += n;
     }
     const json = unframeLine(Buffer.concat(chunks));
-    if (json === undefined) throw new Error(`Journal corruption at byte ${offset}`);
-    return JSON.parse(json) as Entry;
+    if (json === undefined) throw new JournalCorrupt(path, offset);
+    try { return JSON.parse(json) as Entry; }
+    catch (cause) { throw new JournalCorrupt(path, offset, { cause }); }
   } finally { closeSync(fd); }
 }
 
@@ -338,7 +350,7 @@ function loadSync(path: string, expect: JournalExpectation): { dev: FileId; ino:
   try {
     const { dev, ino, size } = fstatIdentitySync(fd);
     if (dev !== expect.dev || ino !== expect.ino || size !== expect.size) throw new Error(`Journal changed while not loaded: ${path} has ${size} bytes, ${expect.size} expected`);
-    const bytes = readFileSync(fd), decoded = decode(bytes);
+    const bytes = readFileSync(fd), decoded = decode(path, bytes);
     if (decoded.entries.length !== expect.count) throw new Error(`Journal changed while not loaded: ${path} has ${decoded.entries.length} entries, ${expect.count} expected`);
     if (decoded.length !== bytes.length) { ftruncateSync(fd, decoded.length); fsyncSync(fd); }
     return { dev, ino, entries: decoded.entries, size: decoded.length };
@@ -359,7 +371,7 @@ async function openHandle(path: string, lazy?: JournalExpectation, apply?: (entr
       const folded = readJournalFold(path, undefined, () => undefined, (_state, entry, offset) => apply(freeze(entry), offset))!;
       size = folded.length; count = folded.seen;
     } else {
-      const decoded = decode(await first.readFile());
+      const decoded = decode(path, await first.readFile());
       entries = decoded.entries; size = decoded.length; count = entries.length;
     }
     const stat = await statHandleIdentity(first);
@@ -378,15 +390,27 @@ async function openHandle(path: string, lazy?: JournalExpectation, apply?: (entr
   };
   let queue: Promise<unknown> = Promise.resolve(), closed = false, failed: unknown, view: Entry[] | undefined;
   let resting = lazy !== undefined, restTimer: ReturnType<typeof setTimeout> | undefined;
-  // Only this process writes the file (A2): a reopened file that is not exactly what was committed was changed by
-  // someone else, and appending to it could interleave records.
+  // Only this process writes the file (A2): verify identity and size before every append, whether the descriptor stayed
+  // open or was reopened, so a second writer or external modification fails immediately instead of corrupting the file.
+  const changed = new WeakSet<object>();
   const reopen = async (): Promise<FileHandle> => {
-    if (file) return file;
+    if (file) {
+      const now = await statHandleIdentity(file);
+      if (now.dev !== dev || now.ino !== ino || now.size !== size) {
+        const error = new Error(`Journal changed while open: ${path} has ${now.size} bytes, ${size} committed`);
+        changed.add(error);
+        throw error;
+      }
+      return file;
+    }
     const f = await open(path, constants.O_RDWR);
     try {
       const now = await statHandleIdentity(f);
-      if (now.dev !== dev || now.ino !== ino || now.size !== size)
-        throw new Error(`Journal changed while closed: ${path} has ${now.size} bytes, ${size} committed`);
+      if (now.dev !== dev || now.ino !== ino || now.size !== size) {
+        const error = new Error(`Journal changed while closed: ${path} has ${now.size} bytes, ${size} committed`);
+        changed.add(error);
+        throw error;
+      }
     }
     catch (error) { await f.close(); throw error; }
     descriptors++;
@@ -424,7 +448,7 @@ async function openHandle(path: string, lazy?: JournalExpectation, apply?: (entr
         const json = JSON.stringify(entry), jsonBytes = Buffer.from(json), line = `${crc32(jsonBytes)} ${json}\n`;
         let target: FileHandle;
         try { target = await reopen(); }
-        catch (error) { unwritten.add(error as object); throw error; }
+        catch (error) { if (!(error && typeof error === 'object' && changed.has(error))) unwritten.add(error as object); throw error; }
         const bytes = Buffer.from(line);
         await writeAt(target, bytes, size);
         await target.sync();
