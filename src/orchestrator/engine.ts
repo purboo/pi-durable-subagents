@@ -40,7 +40,7 @@ import { PENDING_NOTE, generationRids, openingMessage, pendingFollowUps, pending
 import { journalAppends } from '../kernel/journal.ts';
 import { callEntries, entriesOf } from './executor/indexes.ts';
 import { unsealedCommandCalls } from './executor/command.ts';
-import { lazy, writeSettled } from './settled.ts';
+import { lazy, writeSettledRecord } from './settled.ts';
 import { STATS_EVERY_MS, readBytes, writeStats, type OrchestratorStats } from './stats.ts';
 
 const tail = (text: string, n: number) => text.length > n ? `…${text.slice(-(n - 1))}` : text;
@@ -198,7 +198,9 @@ export class Engine {
     const length = wf.journal.count?.() ?? wf.journal.entries().length;
     if (this.settledAt.get(wf.wid) === length) return;
     this.settledAt.set(wf.wid, length);
-    writeSettled(this.ledgers.home, wf, call => this.executor.recovered!(wf.journal, call));
+    const record = writeSettledRecord(this.ledgers.home, wf, call => this.executor.recovered!(wf.journal, call));
+    if (record) this.store.noteSettled(wf, record);
+    else this.store.clearSettled(wf);
   }
   /** Intake passes that ran (ms timestamps of the last minute) and the ledger length after the last one. */
   private passes: number[] = [];
@@ -300,6 +302,7 @@ export class Engine {
     for (const wf of this.store.workflows.values()) if (!lazy(wf)) this.adoptCommands(wf);
     await this.intake();
     for (const wf of this.store.workflows.values()) this.settle(wf);
+    this.store.flushSettledIndex();
     this.startWaiting();
     return { workflows: this.store.workflows.size, calls, skipped };
   }

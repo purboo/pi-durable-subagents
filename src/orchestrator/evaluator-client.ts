@@ -74,11 +74,27 @@ export class EvaluatorClient implements EvaluatorTransport {
     await this.logs;
     this.child?.stdin.end();
     const entries = this.ledgers.orch.entries();
-    for (const entry of entries.filter(e => e.type === 'eval-host' && !entries.some(f => f.type === 'eval-fenced' && f.exec === e.exec))) {
-      const exec = entry.exec as string;
-      const tracked = entries.filter(e => e.type === 'eval-tracked' && e.exec === exec).map(e => e.process as ProcInfo);
-      await this.containment.fence(exec, tracked);
-      await this.ledgers.orch.append('eval-fenced', { exec });
+    const fenced = new Set<string>();
+    const hosts: string[] = [];
+    for (const e of entries) {
+      if (e.type === 'eval-fenced' && typeof e.exec === 'string') fenced.add(e.exec);
+      else if (e.type === 'eval-host' && typeof e.exec === 'string') hosts.push(e.exec);
+    }
+    const unfenced = hosts.filter(exec => !fenced.has(exec));
+    if (unfenced.length) {
+      const needed = new Set(unfenced);
+      const trackedByExec = new Map<string, ProcInfo[]>();
+      for (const e of entries) {
+        if (e.type === 'eval-tracked' && typeof e.exec === 'string' && needed.has(e.exec)) {
+          let list = trackedByExec.get(e.exec);
+          if (!list) trackedByExec.set(e.exec, list = []);
+          list.push(e.process as ProcInfo);
+        }
+      }
+      for (const exec of unfenced) {
+        await this.containment.fence(exec, trackedByExec.get(exec) ?? []);
+        await this.ledgers.orch.append('eval-fenced', { exec });
+      }
     }
     this.child = undefined;
   }

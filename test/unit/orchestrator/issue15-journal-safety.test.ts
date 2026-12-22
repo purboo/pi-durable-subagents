@@ -20,7 +20,7 @@ import type { EvaluatorTransport } from '../../../src/orchestrator/evaluator-cli
 import createExecutor from '../../../src/orchestrator/executor/index.ts';
 import { emptyLedger, foldLedger, holdings } from '../../../src/orchestrator/ledger.ts';
 import { main } from '../../../src/orchestrator/main.ts';
-import { readSettled } from '../../../src/orchestrator/settled.ts';
+import { readSettled, settledIndexPath } from '../../../src/orchestrator/settled.ts';
 import { snapshotFromEntries } from '../../../src/orchestrator/snapshot.ts';
 import { eventsLog, journalPath, orchLedger, pinnedDir, workflowDir } from '../../../src/paths.ts';
 import { JT, type Containment, type Entry, type Spawned } from '../../../src/types.ts';
@@ -444,7 +444,10 @@ test('quarantine resets event pump watermark for workflow-done and survives miss
 
   // Second recovery (lazy/settled path) AND third recovery (eager path with settled removed): both succeed with missing pins & snapshot.
   for (const dropSettled of [false, true]) {
-    if (dropSettled) await rm(join(home, 'cache', 'settled', `${wid}.json`), { force: true });
+    if (dropSettled) {
+      await rm(join(home, 'cache', 'settled', `${wid}.json`), { force: true });
+      await rm(settledIndexPath(home), { force: true });
+    }
     await rm(pinnedDir(home, wid), { recursive: true, force: true });
     const orchN = await openJournal(orchLedger(home));
     const engineN = new Engine({ home, config: {}, orch: orchN }, createExecutor({ home, config: {}, orch: orchN }, { containment: noopContainment() }), { evaluator, discovery });

@@ -329,19 +329,23 @@ export async function openLazyJournal(path: string, expect: JournalExpectation):
   if (!expect || !isFileId(expect.dev) || !isFileId(expect.ino) || !isFileSize(expect.size) ||
       !Number.isSafeInteger(expect.count) || expect.count < 1 || !Number.isSafeInteger(expect.tailLength) ||
       expect.tailLength < 10 || expect.tailLength > expect.size || typeof expect.tail !== 'string') return undefined;
-  let fd: number;
-  try { fd = openSync(path, 'r'); } catch { return undefined; }
+  let fh: FileHandle;
+  try { fh = await open(path, 'r'); } catch { return undefined; }
   try {
-    const { dev, ino, size } = fstatIdentitySync(fd);
+    const { dev, ino, size } = fstatIdentitySync(fh.fd);
     if (dev !== expect.dev || ino !== expect.ino || size !== expect.size) return undefined;
-    const tail = Buffer.alloc(expect.tailLength);
-    for (let read = 0; read < tail.length;) { const n = readSync(fd, tail, read, tail.length - read, size - tail.length + read); if (!n) return undefined; read += n; }
-    if (tail[tail.length - 1] !== 10 || tail.indexOf(10) !== tail.length - 1 || crc32(tail) !== expect.tail) return undefined;
-    if (size > tail.length) {
-      const before = Buffer.alloc(1);
-      if (readSync(fd, before, 0, 1, size - tail.length - 1) !== 1 || before[0] !== 10) return undefined;
+    const extra = size > expect.tailLength ? 1 : 0;
+    const need = expect.tailLength + extra;
+    const buf = Buffer.allocUnsafe(need);
+    for (let read = 0; read < need;) {
+      const { bytesRead } = await fh.read(buf, read, need - read, size - need + read);
+      if (!bytesRead) return undefined;
+      read += bytesRead;
     }
-  } catch { return undefined; } finally { closeSync(fd); }
+    if (extra && buf[0] !== 10) return undefined;
+    const tail = extra ? buf.subarray(1) : buf;
+    if (tail[tail.length - 1] !== 10 || tail.indexOf(10) !== tail.length - 1 || crc32(tail) !== expect.tail) return undefined;
+  } catch { return undefined; } finally { await fh.close(); }
   return openHandle(path, expect);
 }
 /** Decode a journal synchronously as openJournal does (a torn tail is truncated), for a lazy handle's first access. */

@@ -15,7 +15,7 @@ import { compileFanout } from '../compat/fanout.ts';
 import { contentHash, ulid } from '../kernel/ids.ts';
 import { forgetJournalSnapshot, frameLine, JournalCorrupt, openJournal, openLazyJournal, syncDirectory } from '../kernel/journal.ts';
 import { emptyLedger, foldLedger, holdings } from './ledger.ts';
-import { readSettled, settledPath, type SettledFacts } from './settled.ts';
+import { readSettled, readSettledAsync, readSettledIndex, settledPath, writeSettledIndex, type SettledFacts, type SettledRecord } from './settled.ts';
 import { publishFile } from '../kernel/mailbox.ts';
 import { replacePath } from '../kernel/fsx.ts';
 import { cacheDir, digestDir, factsDir, journalPath, pinnedDir, workflowDir } from '../paths.ts';
@@ -194,6 +194,9 @@ export class Store {
   private ledgers: Ledgers;
   /** Terminal workflows awaiting file verification; reuse their immutable revision intent instead of a wrapper. */
   private unverified = new Map<string, Entry>();
+  /** Current settled record per live/lazy workflow, used to persist cache/settled/index.bin without re-reading disk. */
+  private settledRecords = new WeakMap<Workflow, SettledRecord>();
+  private settledIndexDirty = false;
   private verifying = new Map<string, Promise<void>>();
   /** A request can verify pins and then be refused before live work starts. Release those pins after the request. */
   private pinRest = new Map<string, ReturnType<typeof setTimeout>>();
@@ -486,10 +489,31 @@ export class Store {
   private stagedRids(wid: string): string[] {
     return [...this.index().rids.get(wid) ?? []];
   }
+  /** Record a workflow's latest settled cache entry so cache/settled/index.bin includes it on flush. */
+  noteSettled(wf: Workflow, record: SettledRecord): void {
+    this.settledRecords.set(wf, record);
+    this.settledIndexDirty = true;
+  }
+  /** Drop a workflow's settled cache entry (e.g. after journal append, non-settled check, or quarantine). */
+  clearSettled(wf: Workflow | undefined): void {
+    if (wf && this.settledRecords.delete(wf)) this.settledIndexDirty = true;
+  }
+  /** Persist cache/settled/index.bin if any settled workflow was added, updated, invalidated, or pruned. */
+  flushSettledIndex(): void {
+    if (!this.settledIndexDirty) return;
+    const records = new Map<string, SettledRecord>();
+    for (const [wid, wf] of this.workflows) {
+      const record = this.settledRecords.get(wf);
+      if (record) records.set(wid, record);
+    }
+    writeSettledIndex(this.ledgers.home, records);
+    this.settledIndexDirty = false;
+  }
   /** A1, A2: Retire a pruned workflow's handle after its pruned entry is committed; nothing appends to it again. */
   async drop(wid: string): Promise<void> {
     clearTimeout(this.pinRest.get(wid)); this.pinRest.delete(wid);
     const wf = this.workflows.get(wid);
+    this.clearSettled(wf);
     this.workflows.delete(wid);
     await wf?.journal.close();
   }
@@ -590,16 +614,97 @@ export class Store {
       }
     }
   }
+  /** Pre-verify settled workflows concurrently (read-only) before sequential deterministic registration. */
+  private async verifySettledBatch(
+    intents: readonly Entry[],
+    indexRecords: ReadonlyMap<string, SettledRecord>,
+  ): Promise<Map<string, { settled: SettledRecord; journal: JournalHandle; fromIndex: boolean }>> {
+    const verified = new Map<string, { settled: SettledRecord; journal: JournalHandle; fromIndex: boolean }>();
+    if (!intents.length) return verified;
+    const home = this.ledgers.home;
+    const concurrency = Math.min(32, intents.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < intents.length) {
+        const intent = intents[cursor++]!;
+        const wid = String(intent.wid);
+        if (this.workflows.has(wid)) continue;
+        const path = journalPath(home, wid);
+        const indexed = indexRecords.get(wid);
+        if (indexed) {
+          const handle = await openLazyJournal(path, indexed.journal);
+          if (handle) {
+            verified.set(wid, { settled: indexed, journal: handle, fromIndex: true });
+            continue;
+          }
+        }
+        const disk = await readSettledAsync(home, wid);
+        if (disk) {
+          const handle = await openLazyJournal(path, disk.journal);
+          if (handle) verified.set(wid, { settled: disk, journal: handle, fromIndex: false });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    return verified;
+  }
+  /** Register an already-verified lazy settled workflow without decoding its journal or reading pins.json. */
+  private async materializeLazy(intent: Entry, settled: SettledRecord, lazy: JournalHandle): Promise<Workflow> {
+    const wid = intent.wid as string, existing = this.workflows.get(wid);
+    if (existing) { await lazy.close(); return existing; }
+    try {
+      const current = settled.revised ?? intent;
+      const dir = settled.revision === 1 ? pinnedDir(this.ledgers.home, wid) : join(pinnedDir(this.ledgers.home, wid), `r${settled.revision}`);
+      const facts: SettledFacts = { revision: settled.revision, ...(settled.revised ? { revised: settled.revised } : {}), done: settled.done, resumed: settled.resumed, quiet: settled.quiet, calls: settled.calls, sweep: settled.sweep };
+      const wf: Workflow = { wid, revision: settled.revision, origin: intent.origin as string, cwd: intent.cwd as string, journal: lazy, pins: undefined as unknown as Pins, scriptPath: join(dir, 'script.js'), inputs: {}, settled: facts, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
+      this.releasePins(wf);
+      this.unverified.set(wid, current);
+      this.settledRecords.set(wf, settled);
+      lazy.onAppend = () => { this.clearSettled(wf); this.appended?.(wid); };
+      this.workflows.set(wid, wf);
+      if (!this.index().created.has(String(intent.rid))) await this.ledgers.orch.append(JT.created, { rid: intent.rid, wid, origin: intent.origin });
+      return wf;
+    } catch (error) { this.workflows.delete(wid); this.unverified.delete(wid); await lazy.close(); throw error; }
+  }
   /** A1, A5: Restore committed revisions; the engine reconciles pending retirement intents. A pruned wid is never
    *  materialized again; its interrupted removal is finished here (a failure is reported and retried next start). */
   async recover(): Promise<void> {
     const pruned = this.pruned();
     if (pruned.size > 0) await this.removePruned(pruned);
-    for (const intent of [...this.index().createIntents]) if (!pruned.has(String(intent.wid))) await this.materialize(intent);
+    const { records: indexRecords, loaded: indexLoaded } = readSettledIndex(this.ledgers.home);
+    const activeIntents: Entry[] = [];
+    const seen = new Set<string>();
+    for (const intent of [...this.index().createIntents]) {
+      const wid = String(intent.wid);
+      if (pruned.has(wid) || seen.has(wid)) continue;
+      seen.add(wid);
+      activeIntents.push(intent);
+    }
+    const verified = await this.verifySettledBatch(activeIntents, indexRecords);
+    let fromIndexHits = 0, fromDiskHits = 0;
+    for (const hit of verified.values()) {
+      if (hit.fromIndex) fromIndexHits++;
+      else fromDiskHits++;
+    }
+    if (!indexLoaded || fromDiskHits > 0 || fromIndexHits !== indexRecords.size) this.settledIndexDirty = true;
+    try {
+      for (const intent of activeIntents) {
+        const wid = String(intent.wid);
+        const hit = verified.get(wid);
+        if (hit) {
+          verified.delete(wid);
+          await this.materializeLazy(intent, hit.settled, hit.journal);
+        } else {
+          await this.materialize(intent, false);
+        }
+      }
+    } finally {
+      if (verified.size) await Promise.allSettled([...verified.values()].map(h => h.journal.close()));
+    }
   }
   /** A1: A workflow that already ended (its journal's current revision is terminal) is materialized from its pinned
    *  files' record without verifying them (see ready): a start does not hash the pinned files of finished history. */
-  private async materialize(intent: Entry): Promise<Workflow> {
+  private async materialize(intent: Entry, trySettled = true): Promise<Workflow> {
     const wid = intent.wid as string, existing = this.workflows.get(wid);
     if (existing) return existing;
     if (this.pruned().has(wid)) throw new Error(`Workflow ${wid} was pruned`);
@@ -609,20 +714,9 @@ export class Store {
     });
     // A settled workflow (settled.ts) whose journal is still what its record describes opens without decoding it,
     // and leaves pins unloaded behind the lazy accessor until ready() verifies and populates them on live use.
-    const settled = readSettled(this.ledgers.home, wid), lazy = settled && await openLazyJournal(path, settled.journal);
-    if (settled && lazy) {
-      try {
-        const current = settled.revised ?? intent;
-        const dir = settled.revision === 1 ? pinnedDir(this.ledgers.home, wid) : join(pinnedDir(this.ledgers.home, wid), `r${settled.revision}`);
-        const facts: SettledFacts = { revision: settled.revision, ...(settled.revised ? { revised: settled.revised } : {}), done: settled.done, resumed: settled.resumed, quiet: settled.quiet, calls: settled.calls, sweep: settled.sweep };
-        const wf: Workflow = { wid, revision: settled.revision, origin: intent.origin as string, cwd: intent.cwd as string, journal: lazy, pins: undefined as unknown as Pins, scriptPath: join(dir, 'script.js'), inputs: {}, settled: facts, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
-        this.releasePins(wf);
-        this.unverified.set(wid, current);
-        lazy.onAppend = () => this.appended?.(wid);
-        this.workflows.set(wid, wf);
-        if (!this.index().created.has(String(intent.rid))) await this.ledgers.orch.append(JT.created, { rid: intent.rid, wid, origin: intent.origin });
-        return wf;
-      } catch (error) { this.workflows.delete(wid); this.unverified.delete(wid); await lazy.close(); throw error; }
+    if (trySettled) {
+      const settled = readSettled(this.ledgers.home, wid), lazy = settled && await openLazyJournal(path, settled.journal);
+      if (settled && lazy) return this.materializeLazy(intent, settled, lazy);
     }
     // A new workflow publishes its pins before its journal exists (a failed publication leaves no journal).
     // If a prior quarantine moved journal.jsonl aside as journal.jsonl.corrupt-* and crashed before publishing the
@@ -657,7 +751,7 @@ export class Store {
       wf = { wid, revision: ended ? revision : 1, origin: intent.origin as string, cwd: intent.cwd as string, journal, ...files, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
       if (ended) { this.releasePins(wf); this.unverified.set(wid, current); }
     } catch (error) { await journal.close(); throw error; }
-    journal.onAppend = () => this.appended?.(wid);
+    journal.onAppend = () => { this.clearSettled(wf); this.appended?.(wid); };
     this.workflows.set(wid, wf);
     if (!journal.entries().length) await journal.append('wf-created', { rid: intent.rid, origin: intent.origin, cwd: intent.cwd, revision: 1,
       ...(intent.name !== undefined ? { name: intent.name } : {}), ...(intent.wake ? { wake: intent.wake } : {}) });
@@ -740,6 +834,7 @@ export class Store {
   }
   /** A1: Close shared journals only after engine and executor activity retires. */
   async close(): Promise<void> {
+    this.flushSettledIndex();
     for (const timer of this.pinRest.values()) clearTimeout(timer);
     this.pinRest.clear();
     const results = await Promise.allSettled([...this.workflows.values()].map(w => w.journal.close()));
