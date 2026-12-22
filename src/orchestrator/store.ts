@@ -498,6 +498,9 @@ export class Store {
   clearSettled(wf: Workflow | undefined): void {
     if (wf && this.settledRecords.delete(wf)) this.settledIndexDirty = true;
   }
+  private clearSettledByWid(wid: string): void {
+    this.clearSettled(this.workflows.get(wid));
+  }
   /** Persist cache/settled/index.bin if any settled workflow was added, updated, invalidated, or pruned. */
   flushSettledIndex(): void {
     if (!this.settledIndexDirty) return;
@@ -514,6 +517,7 @@ export class Store {
     clearTimeout(this.pinRest.get(wid)); this.pinRest.delete(wid);
     const wf = this.workflows.get(wid);
     this.clearSettled(wf);
+    if (wf) wf.journal.onAppend = undefined;
     this.workflows.delete(wid);
     await wf?.journal.close();
   }
@@ -614,7 +618,8 @@ export class Store {
       }
     }
   }
-  /** Pre-verify settled workflows concurrently (read-only) before sequential deterministic registration. */
+  /** Pre-verify settled workflows concurrently (read-only) before sequential deterministic registration.
+   *  If descriptor pressure (EMFILE/ENFILE) occurs under concurrency, drain in-flight workers and finish serially. */
   private async verifySettledBatch(
     intents: readonly Entry[],
     indexRecords: ReadonlyMap<string, SettledRecord>,
@@ -622,30 +627,50 @@ export class Store {
     const verified = new Map<string, { settled: SettledRecord; journal: JournalHandle; fromIndex: boolean }>();
     if (!intents.length) return verified;
     const home = this.ledgers.home;
-    const concurrency = Math.min(32, intents.length);
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < intents.length) {
-        const intent = intents[cursor++]!;
-        const wid = String(intent.wid);
-        if (this.workflows.has(wid)) continue;
-        const path = journalPath(home, wid);
-        const indexed = indexRecords.get(wid);
-        if (indexed) {
-          const handle = await openLazyJournal(path, indexed.journal);
-          if (handle) {
-            verified.set(wid, { settled: indexed, journal: handle, fromIndex: true });
-            continue;
-          }
+    const verifyOne = async (intent: Entry, rethrowFdLimit: boolean) => {
+      const wid = String(intent.wid);
+      if (this.workflows.has(wid)) return;
+      const path = journalPath(home, wid);
+      const opts = rethrowFdLimit ? { rethrowFdLimit: true } : undefined;
+      const indexed = indexRecords.get(wid);
+      if (indexed) {
+        const handle = await openLazyJournal(path, indexed.journal, opts);
+        if (handle) {
+          verified.set(wid, { settled: indexed, journal: handle, fromIndex: true });
+          return;
         }
-        const disk = await readSettledAsync(home, wid);
-        if (disk) {
-          const handle = await openLazyJournal(path, disk.journal);
-          if (handle) verified.set(wid, { settled: disk, journal: handle, fromIndex: false });
+      }
+      const disk = await readSettledAsync(home, wid, opts);
+      if (disk) {
+        const handle = await openLazyJournal(path, disk.journal, opts);
+        if (handle) verified.set(wid, { settled: disk, journal: handle, fromIndex: false });
+      }
+    };
+    const concurrency = Math.min(32, intents.length);
+    const retrySerial: Entry[] = [];
+    let cursor = 0;
+    let throttled = false;
+    const worker = async () => {
+      while (!throttled && cursor < intents.length) {
+        const intent = intents[cursor++]!;
+        try {
+          await verifyOne(intent, true);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (code === 'EMFILE' || code === 'ENFILE') {
+            throttled = true;
+            retrySerial.push(intent);
+            return;
+          }
+          throw error;
         }
       }
     };
     await Promise.all(Array.from({ length: concurrency }, worker));
+    if (retrySerial.length || cursor < intents.length) {
+      for (const intent of retrySerial) await verifyOne(intent, false);
+      while (cursor < intents.length) await verifyOne(intents[cursor++]!, false);
+    }
     return verified;
   }
   /** Register an already-verified lazy settled workflow without decoding its journal or reading pins.json. */
@@ -660,7 +685,7 @@ export class Store {
       this.releasePins(wf);
       this.unverified.set(wid, current);
       this.settledRecords.set(wf, settled);
-      lazy.onAppend = () => { this.clearSettled(wf); this.appended?.(wid); };
+      lazy.onAppend = () => { this.clearSettledByWid(wid); this.appended?.(wid); };
       this.workflows.set(wid, wf);
       if (!this.index().created.has(String(intent.rid))) await this.ledgers.orch.append(JT.created, { rid: intent.rid, wid, origin: intent.origin });
       return wf;
@@ -751,7 +776,7 @@ export class Store {
       wf = { wid, revision: ended ? revision : 1, origin: intent.origin as string, cwd: intent.cwd as string, journal, ...files, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
       if (ended) { this.releasePins(wf); this.unverified.set(wid, current); }
     } catch (error) { await journal.close(); throw error; }
-    journal.onAppend = () => { this.clearSettled(wf); this.appended?.(wid); };
+    journal.onAppend = () => { this.clearSettledByWid(wid); this.appended?.(wid); };
     this.workflows.set(wid, wf);
     if (!journal.entries().length) await journal.append('wf-created', { rid: intent.rid, origin: intent.origin, cwd: intent.cwd, revision: 1,
       ...(intent.name !== undefined ? { name: intent.name } : {}), ...(intent.wake ? { wake: intent.wake } : {}) });

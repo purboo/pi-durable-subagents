@@ -325,12 +325,17 @@ function lastLine(fd: number, size: number): Buffer | undefined {
  *  size, the same last line), the handle reports `loaded: false` and `count()` from it, and decodes the whole file
  *  (verifying it as openJournal does) on the first access to its entries or the first append. Undefined when the file
  *  is not what was expected: the caller opens it eagerly. Decoding later finds the same bytes or throws (one writer). */
-export async function openLazyJournal(path: string, expect: JournalExpectation): Promise<JournalHandle | undefined> {
+export async function openLazyJournal(path: string, expect: JournalExpectation, options?: { rethrowFdLimit?: boolean }): Promise<JournalHandle | undefined> {
   if (!expect || !isFileId(expect.dev) || !isFileId(expect.ino) || !isFileSize(expect.size) ||
       !Number.isSafeInteger(expect.count) || expect.count < 1 || !Number.isSafeInteger(expect.tailLength) ||
       expect.tailLength < 10 || expect.tailLength > expect.size || typeof expect.tail !== 'string') return undefined;
   let fh: FileHandle;
-  try { fh = await open(path, 'r'); } catch { return undefined; }
+  try { fh = await open(path, 'r'); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (options?.rethrowFdLimit && (code === 'EMFILE' || code === 'ENFILE')) throw error;
+    return undefined;
+  }
   try {
     const { dev, ino, size } = fstatIdentitySync(fh.fd);
     if (dev !== expect.dev || ino !== expect.ino || size !== expect.size) return undefined;

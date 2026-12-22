@@ -128,8 +128,8 @@ export function readSettled(home: string, wid: string): SettledRecord | undefine
 }
 
 /** Asynchronous variant of readSettled for bounded-concurrency startup recovery. */
-export async function readSettledAsync(home: string, wid: string): Promise<SettledRecord | undefined> {
-  return validateSettledRecord(await readCacheAsync(settledPath(home, wid)), wid);
+export async function readSettledAsync(home: string, wid: string, options?: { rethrowFdLimit?: boolean }): Promise<SettledRecord | undefined> {
+  return validateSettledRecord(await readCacheAsync(settledPath(home, wid), options), wid);
 }
 
 /** Load the consolidated settled-records index (cache/settled/index.bin), or an empty map if absent/corrupt/mismatched. */

@@ -17,8 +17,17 @@ export function readCache(path: string): Record<string, unknown> | undefined {
   try { return parseCache(readFileSync(path, "utf8")); } catch { return undefined; }
 }
 
-export async function readCacheAsync(path: string): Promise<Record<string, unknown> | undefined> {
-  try { return parseCache(await readFile(path, "utf8")); } catch { return undefined; }
+const isFdLimitError = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EMFILE" || code === "ENFILE";
+};
+
+export async function readCacheAsync(path: string, options?: { rethrowFdLimit?: boolean }): Promise<Record<string, unknown> | undefined> {
+  try { return parseCache(await readFile(path, "utf8")); }
+  catch (error) {
+    if (options?.rethrowFdLimit && isFdLimitError(error)) throw error;
+    return undefined;
+  }
 }
 /** Read a framed binary cache written by writeBinaryCache (`<8-hex-crc>\n<payload>`), or undefined if absent/corrupt. */
 export function readBinaryCache(path: string): Buffer | undefined {

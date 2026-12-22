@@ -404,3 +404,88 @@ test('openLazyJournal single-read async verification handles 1-line journals and
   const lazy2Bad = await openLazyJournal(p2, exp2);
   assert.equal(lazy2Bad, undefined, 'corrupted pre-tail byte rejects lazy open');
 });
+
+test('Store.recover falls back to serial lazy verification on EMFILE without degrading to eager open, and drop detaches onAppend', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsa-emfile-recover-'));
+  const cwd = join(dir, 'project');
+  await mkdir(cwd, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const boot = async () => {
+    const orch = await openJournal(orchLedger(dir));
+    const ledgers: Ledgers = { home: dir, config: { k: { idleExitMs: 5000 } }, orch };
+    const ev = new ManualEvaluator();
+    const engine = new Engine(ledgers, fakeExecutor(ledgers, { recovered: true, forwards: true }), {
+      evaluator: ev,
+      discovery: { home: dir, agentDir: join(dir, 'config'), globalNpmRoot: null },
+    });
+    await engine.recover();
+    return { orch, ev, engine, close: async () => { await engine.close(); await orch.close(); } };
+  };
+
+  const count = 40;
+  const wids: string[] = [];
+  const h1 = await boot();
+  for (let i = 1; i <= count; i++) {
+    const rid = `r${i}`;
+    await publishRequest(orchInbox(dir), { rid, from: 'cli:t', to: 'orch', sseq: i, kind: 'run', body: { source: 'emit(1);', cwd } } satisfies Request<RunBody>);
+  }
+  await h1.engine.intake();
+  for (let i = 1; i <= count; i++) {
+    const wid = String(h1.orch.entries().find(e => e.type === JT.created && e.rid === `r${i}`)!.wid);
+    wids.push(wid);
+    const evNum = Number(h1.ev.messages.findLast(m => m.t === 'start' && m.wid === wid)!.ev);
+    h1.ev.receive({ t: 'done', wid, ev: evNum, result: 1 });
+  }
+  await h1.engine.intake();
+  for (const wid of wids) {
+    for (let i = 0; i < 200 && !existsSync(settledPath(dir, wid)); i++) await delay(5);
+    assert.ok(existsSync(settledPath(dir, wid)));
+  }
+  await h1.close();
+
+  // Simulate tight RLIMIT_NOFILE: reject concurrent fsp.open calls beyond 4 in-flight descriptors with EMFILE.
+  const realOpen = fsp.open;
+  let inFlight = 0;
+  let emfileHits = 0;
+  t.mock.method(fsp, 'open', async (...args: Parameters<typeof fsp.open>) => {
+    if (inFlight >= 4) {
+      emfileHits++;
+      throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+    }
+    inFlight++;
+    try {
+      const fh = await realOpen(...args);
+      const origClose = fh.close.bind(fh);
+      let closed = false;
+      fh.close = async () => {
+        if (!closed) { closed = true; inFlight--; }
+        return origClose();
+      };
+      return fh;
+    } catch (error) {
+      inFlight--;
+      throw error;
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const orch2 = await openJournal(orchLedger(dir));
+  const store2 = new Store({ home: dir, config: {}, orch: orch2 });
+  await store2.recover();
+  assert.ok(emfileHits > 0, 'concurrent verification hit simulated EMFILE cap');
+  assert.equal(store2.workflows.size, count);
+  for (const wid of wids) {
+    assert.equal(store2.workflows.get(wid)!.journal.loaded, false, `${wid} still opens lazily after EMFILE serial fallback`);
+  }
+
+  // N1: drop() detaches journal.onAppend so an externally retained handle cannot pin a dropped Workflow.
+  const droppedWid = wids[0]!;
+  const droppedJournal = store2.workflows.get(droppedWid)!.journal;
+  assert.equal(typeof droppedJournal.onAppend, 'function');
+  await store2.drop(droppedWid);
+  assert.equal(droppedJournal.onAppend, undefined, 'drop() detaches journal.onAppend');
+  await store2.close();
+  await orch2.close();
+});
