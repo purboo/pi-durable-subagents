@@ -18,7 +18,7 @@ import { emptyLedger, foldLedger, holdings } from './ledger.ts';
 import { readSettled, settledPath, type SettledFacts } from './settled.ts';
 import { publishFile } from '../kernel/mailbox.ts';
 import { replacePath } from '../kernel/fsx.ts';
-import { digestDir, factsDir, journalPath, pinnedDir, workflowDir } from '../paths.ts';
+import { cacheDir, digestDir, factsDir, journalPath, pinnedDir, workflowDir } from '../paths.ts';
 import { JT, type Entry, type JournalHandle, type Request, type RunBody, type ReviseBody } from '../types.ts';
 import type { Ledgers } from './contract.ts';
 import { pinOrigin } from './origin.ts';
@@ -506,14 +506,95 @@ export class Store {
     for (const name of cached) if (name.startsWith(`${wid}.json.`) && name.endsWith('.tmp')) await rm(join(digestDir(this.ledgers.home), name), { force: true });
     await rm(join(factsDir(this.ledgers.home), wid), { recursive: true, force: true });
   }
+  /** Finish any interrupted pruned-workflow removals in two phases: remove authoritative workflow/staging trees and
+   *  sync both roots once (retrying any prior interrupted or failed directory sync in O(1)), then scan derived cache
+   *  directories once so readers cannot publish a new digest for a still-live journal between scan and unlink. */
+  private async removePruned(pruned: ReadonlySet<string>): Promise<void> {
+    const home = this.ledgers.home;
+    const wRoot = join(home, 'w'), stagingRoot = join(home, 'staging');
+    const digests = digestDir(home), settledRoot = join(cacheDir(home), 'settled'), facts = factsDir(home);
+    const listOrEmpty = (dir: string) => readdir(dir).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[];
+      throw error;
+    });
+    const fallbackAll = async () => {
+      for (const wid of pruned) {
+        try { await this.remove(wid); }
+        catch (error) { console.error(`durable-subagents: removal of pruned workflow ${wid} failed, retrying at next start: ${String(error)}`); }
+      }
+    };
+    let wNames: string[], stagingNames: string[];
+    try {
+      [wNames, stagingNames] = await Promise.all([listOrEmpty(wRoot), listOrEmpty(stagingRoot)]);
+    } catch {
+      await fallbackAll();
+      return;
+    }
+    const wSet = new Set(wNames), stagingSet = new Set(stagingNames);
+    for (const wid of pruned) {
+      try {
+        const hasW = wSet.has(wid);
+        const rids = this.stagedRids(wid).filter(rid => !rid || rid === '.' || rid === '..' || stagingSet.has(encodeURIComponent(rid)));
+        if (!hasW && !rids.length) continue;
+        if (hasW) await rm(workflowDir(home, wid), { recursive: true, force: true });
+        for (const rid of rids) await rm(this.stagePath(rid), { recursive: true, force: true });
+      } catch (error) {
+        console.error(`durable-subagents: removal of pruned workflow ${wid} failed, retrying at next start: ${String(error)}`);
+      }
+    }
+    try { await syncDirectory(wRoot).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+    catch (error) { console.error(`durable-subagents: directory sync after pruned workflow removal failed: ${String(error)}`); }
+    try { await syncDirectory(stagingRoot).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+    catch (error) { console.error(`durable-subagents: directory sync after pruned staging removal failed: ${String(error)}`); }
+    // Phase 2: scan derived caches only after workflow journals are gone so concurrent readers cannot slip in a digest.
+    let digestNames: string[], settledNames: string[], factsNames: string[];
+    try {
+      [digestNames, settledNames, factsNames] = await Promise.all([
+        listOrEmpty(digests), listOrEmpty(settledRoot), listOrEmpty(facts),
+      ]);
+    } catch {
+      await fallbackAll();
+      return;
+    }
+    const settledSet = new Set(settledNames), factsSet = new Set(factsNames);
+    const digestJson = new Set<string>(), digestTmps = new Map<string, string[]>();
+    for (const name of digestNames) {
+      if (name.endsWith('.json')) {
+        const wid = name.slice(0, -5);
+        if (pruned.has(wid)) digestJson.add(wid);
+      } else if (name.endsWith('.tmp')) {
+        const dot = name.indexOf('.json.');
+        if (dot > 0) {
+          const wid = name.slice(0, dot);
+          if (pruned.has(wid)) {
+            let list = digestTmps.get(wid);
+            if (!list) digestTmps.set(wid, list = []);
+            list.push(name);
+          }
+        }
+      }
+    }
+    for (const wid of pruned) {
+      const hasDigest = digestJson.has(wid);
+      const tmps = digestTmps.get(wid);
+      const hasSettled = settledSet.has(`${wid}.json`);
+      const hasFacts = factsSet.has(wid);
+      if (!hasDigest && !tmps && !hasSettled && !hasFacts) continue;
+      try {
+        if (hasDigest) await rm(join(digests, `${wid}.json`), { force: true });
+        if (hasSettled) await rm(settledPath(home, wid), { force: true });
+        if (tmps) for (const name of tmps) await rm(join(digests, name), { force: true });
+        if (hasFacts) await rm(join(facts, wid), { recursive: true, force: true });
+      } catch (error) {
+        console.error(`durable-subagents: removal of pruned workflow ${wid} failed, retrying at next start: ${String(error)}`);
+      }
+    }
+  }
   /** A1, A5: Restore committed revisions; the engine reconciles pending retirement intents. A pruned wid is never
    *  materialized again; its interrupted removal is finished here (a failure is reported and retried next start). */
   async recover(): Promise<void> {
     const pruned = this.pruned();
-    for (const wid of pruned) {
-      try { await this.remove(wid); }
-      catch (error) { console.error(`durable-subagents: removal of pruned workflow ${wid} failed, retrying at next start: ${String(error)}`); }
-    }
+    if (pruned.size > 0) await this.removePruned(pruned);
     for (const intent of [...this.index().createIntents]) if (!pruned.has(String(intent.wid))) await this.materialize(intent);
   }
   /** A1: A workflow that already ended (its journal's current revision is terminal) is materialized from its pinned
@@ -526,16 +607,15 @@ export class Store {
     const fallbackPins = (): PinnedFiles => ({
       pins: { source: '', args: null, agents: [], inputs: {} }, scriptPath: join(pinnedDir(this.ledgers.home, wid), 'script.js'), inputs: {},
     });
-    // A settled workflow (settled.ts) whose journal is still what its record describes opens without decoding it.
+    // A settled workflow (settled.ts) whose journal is still what its record describes opens without decoding it,
+    // and leaves pins unloaded behind the lazy accessor until ready() verifies and populates them on live use.
     const settled = readSettled(this.ledgers.home, wid), lazy = settled && await openLazyJournal(path, settled.journal);
     if (settled && lazy) {
       try {
         const current = settled.revised ?? intent;
-        const files = settled.done?.quarantined === true
-          ? await this.pinnedFiles(wid, settled.revision, current, false).catch(fallbackPins)
-          : await this.pinnedFiles(wid, settled.revision, current, false);
+        const dir = settled.revision === 1 ? pinnedDir(this.ledgers.home, wid) : join(pinnedDir(this.ledgers.home, wid), `r${settled.revision}`);
         const facts: SettledFacts = { revision: settled.revision, ...(settled.revised ? { revised: settled.revised } : {}), done: settled.done, resumed: settled.resumed, quiet: settled.quiet, calls: settled.calls, sweep: settled.sweep };
-        const wf: Workflow = { wid, revision: settled.revision, origin: intent.origin as string, cwd: intent.cwd as string, journal: lazy, ...files, settled: facts, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
+        const wf: Workflow = { wid, revision: settled.revision, origin: intent.origin as string, cwd: intent.cwd as string, journal: lazy, pins: undefined as unknown as Pins, scriptPath: join(dir, 'script.js'), inputs: {}, settled: facts, ...(intent.wake ? { wake: intent.wake as Workflow['wake'] } : {}) };
         this.releasePins(wf);
         this.unverified.set(wid, current);
         lazy.onAppend = () => this.appended?.(wid);

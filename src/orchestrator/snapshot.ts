@@ -3,11 +3,12 @@
 import { initiatorSummary, restartLine } from "./restart.ts";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import * as v8 from "node:v8";
 import { FANOUT_BODIES } from "../compat/fanout.ts";
 import { fileIdentityKey, isFileId, isFileSize, statIdentitySync, type FileId } from "../kernel/fsx.ts";
 import { crc32, forgetJournalSnapshot, forgetJournalSnapshotsIf, journalAppends, readJournalRecord, readJournalSnapshot, readJournalUncached, type JournalRecord } from "../kernel/journal.ts";
-import { readCache, writeCache } from "../kernel/cache.ts";
-import { digestDir, journalPath, pinnedDir, workflowDir } from "../paths.ts";
+import { readBinaryCache, readCache, writeBinaryCache, writeCache } from "../kernel/cache.ts";
+import { cacheDir, digestDir, journalPath, pinnedDir, workflowDir } from "../paths.ts";
 import { JT, askText, attentionEntries, isEntry, type AttentionItem, type CallResult, type Entry, type EntryOf, type ResourceStats } from "../types.ts";
 import { parseModel, resolveModel, type Model } from "../compat/model.ts";
 import { heldOn, isModelPool, modelLimit, modelPool, slotsFull } from "./slots.ts";
@@ -719,7 +720,69 @@ export function workflowDigest(home: string, wid: string, ledger?: string): Work
 /** Settled journals a status listing checked without keeping their digest: the journal's identity and who owns the
  *  workflow. A listing covers every workflow of the machine (thousands) but shows only a few finished ones; keeping
  *  all their digests in `digests` cost each pi process hundreds of MB from its first `status` or `send`. */
-const settledMarks = new Map<string, { dev: FileId; ino: FileId; size: number; origin?: string; session?: string }>();
+type SettledMark = { dev: FileId; ino: FileId; size: number; origin?: string; session?: string };
+const settledMarks = new Map<string, SettledMark>();
+const SETTLED_MARKS_VERSION = 1;
+interface SettledMarksCache { v: number; digestV: string; home: string; marks: Map<string, SettledMark> }
+export const settledMarksPath = (home: string) => join(cacheDir(home), "settled-marks.bin");
+const persistedMarksByHome = new Map<string, Map<string, SettledMark>>();
+const sameMark = (a: SettledMark | undefined, b: SettledMark | undefined): boolean =>
+  !!a && !!b && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.origin === b.origin && a.session === b.session;
+function loadSettledMarks(home: string): Map<string, SettledMark> | undefined {
+  const v = digestVersion();
+  if (!v) return undefined;
+  const key = `${home}\0${cacheDir(home)}\0${v}`;
+  const existing = persistedMarksByHome.get(key);
+  if (existing) return existing;
+  const marks = new Map<string, SettledMark>();
+  const payload = readBinaryCache(settledMarksPath(home));
+  if (payload) {
+    try {
+      const cached = v8.deserialize(payload) as Partial<SettledMarksCache> | undefined;
+      if (cached?.v === SETTLED_MARKS_VERSION && cached.digestV === v && cached.home === home && cached.marks instanceof Map) {
+        for (const [wid, m] of cached.marks) {
+          if (typeof wid !== "string" || !m || !isFileId(m.dev) || !isFileId(m.ino) || !isFileSize(m.size)) continue;
+          if ((m.origin !== undefined && typeof m.origin !== "string") || (m.session !== undefined && typeof m.session !== "string")) continue;
+          const clean: SettledMark = { dev: m.dev, ino: m.ino, size: m.size, ...(m.origin !== undefined ? { origin: m.origin } : {}), ...(m.session !== undefined ? { session: m.session } : {}) };
+          marks.set(wid, clean);
+          const path = pathsOf(home, wid).journal;
+          if (!settledMarks.has(path)) settledMarks.set(path, clean);
+        }
+      }
+    } catch { /* A corrupt cache only costs one cold rebuild from per-workflow digests. */ }
+  }
+  persistedMarksByHome.set(key, marks);
+  return marks;
+}
+function saveSettledMarks(home: string, persisted: Map<string, SettledMark> | undefined, currentWids: ReadonlySet<string>): void {
+  const v = digestVersion();
+  if (!v || !persisted) return;
+  let dirty = false;
+  for (const wid of [...persisted.keys()]) {
+    if (!currentWids.has(wid)) { persisted.delete(wid); dirty = true; }
+  }
+  for (const wid of currentWids) {
+    const path = pathsOf(home, wid).journal;
+    let mark = settledMarks.get(path);
+    if (!mark) {
+      const memo = digests.get(path);
+      if (memo?.digest.settled) {
+        const { origin, session } = memo.digest.snapshot;
+        mark = { dev: memo.dev, ino: memo.ino, size: memo.size, ...(origin !== undefined ? { origin } : {}), ...(session !== undefined ? { session } : {}) };
+      }
+    }
+    if (mark) {
+      if (!sameMark(persisted.get(wid), mark)) { persisted.set(wid, mark); dirty = true; }
+    } else if (persisted.delete(wid)) {
+      dirty = true;
+    }
+  }
+  if (!dirty) return;
+  try {
+    const payload = v8.serialize({ v: SETTLED_MARKS_VERSION, digestV: v, home, marks: persisted } satisfies SettledMarksCache);
+    writeBinaryCache(settledMarksPath(home), payload, join(home, "w"));
+  } catch { /* A cache write failure only costs per-workflow digest reads next cold start. */ }
+}
 /** Replace a settled digest that no poller held before (`held`) by its mark: the next reader takes it from disk. */
 function markSettled(path: string): void {
   const memo = digests.get(path);
@@ -1377,7 +1440,11 @@ function snapshots(home: string, origin?: string): { all: Listed[]; since?: numb
     const wf = labelled(workflowSnapshot(home, wid), labels(wid), session(wid)), withOrigin = wf.origin === undefined && ledgerOrigin !== undefined ? { ...wf, origin: ledgerOrigin } : wf;
     return isLive(withOrigin) && held(wid) ? { ...withOrigin, paused: true } : withOrigin;
   };
-  const all = [...origins(home)].sort(([a], [b]) => a < b ? 1 : a > b ? -1 : 0).map(([wid, ledgerOrigin]): Listed => {
+  const persisted = loadSettledMarks(home);
+  const originEntries = [...origins(home)].sort(([a], [b]) => a < b ? 1 : a > b ? -1 : 0);
+  const currentWids = new Set<string>();
+  const all = originEntries.map(([wid, ledgerOrigin]): Listed => {
+    currentWids.add(wid);
     const facts = settledFacts(home, wid);
     if (facts) {
       let wf: WorkflowSnapshot | undefined;
@@ -1387,6 +1454,7 @@ function snapshots(home: string, origin?: string): { all: Listed[]; since?: numb
     const wf = full(wid, ledgerOrigin);
     return { wid, settled: settled(wf), own: owned(wf), snapshot: () => wf };
   }).sort((a, b) => Number(b.own) - Number(a.own));
+  saveSettledMarks(home, persisted, currentWids);
   return { all, ...(since !== undefined ? { since } : {}) };
 }
 
