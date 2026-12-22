@@ -1,15 +1,33 @@
 // Rebuildable reader caches: checked payloads, published whole, with no durable authority.
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { crc32 } from "./journal.ts";
 import { replacePathSync } from "./fsx.ts";
 
-export function readCache(path: string): Record<string, unknown> | undefined {
+function parseCache(text: string): Record<string, unknown> | undefined {
   try {
-    const { checksum, ...record } = JSON.parse(readFileSync(path, "utf8"));
+    const { checksum, ...record } = JSON.parse(text);
     return checksum === crc32(Buffer.from(JSON.stringify(record))) ? record : undefined;
   } catch { return undefined; }
+}
+
+export function readCache(path: string): Record<string, unknown> | undefined {
+  try { return parseCache(readFileSync(path, "utf8")); } catch { return undefined; }
+}
+
+const isFdLimitError = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EMFILE" || code === "ENFILE";
+};
+
+export async function readCacheAsync(path: string, options?: { rethrowFdLimit?: boolean }): Promise<Record<string, unknown> | undefined> {
+  try { return parseCache(await readFile(path, "utf8")); }
+  catch (error) {
+    if (options?.rethrowFdLimit && isFdLimitError(error)) throw error;
+    return undefined;
+  }
 }
 /** Read a framed binary cache written by writeBinaryCache (`<8-hex-crc>\n<payload>`), or undefined if absent/corrupt. */
 export function readBinaryCache(path: string): Buffer | undefined {

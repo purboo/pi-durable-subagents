@@ -14,7 +14,7 @@ import { readCache, writeCache } from '../../../../src/kernel/cache.ts';
 import { publishRequest } from '../../../../src/kernel/mailbox.ts';
 import { journalPath, orchInbox, orchLedger } from '../../../../src/paths.ts';
 import { Engine } from '../../../../src/orchestrator/engine.ts';
-import { readSettled, settledFacts, settledPath } from '../../../../src/orchestrator/settled.ts';
+import { readSettled, settledFacts, settledIndexPath, settledPath } from '../../../../src/orchestrator/settled.ts';
 import { statusView, workflowSnapshot } from '../../../../src/orchestrator/snapshot.ts';
 import { JT, type Request, type RunBody, type EvalToOrch, type OrchToEval } from '../../../../src/types.ts';
 import type { Ledgers } from '../../../../src/orchestrator/contract.ts';
@@ -180,13 +180,15 @@ test('a tampered or stale record, or a journal appended after it (a crash before
   const f = await home(t), a = await f.boot(), w = await f.finished(a);
   const path = settledPath(f.dir, w.wid), good = await readFile(path, 'utf8');
   await f.close();
-  // A changed field: the checksum fails.
+  // A changed field: the checksum fails (remove consolidated index so per-workflow record is exercised).
+  await rm(settledIndexPath(f.dir), { force: true });
   await writeFile(path, JSON.stringify({ ...JSON.parse(good), revision: 2 }));
   let b = await f.boot();
   assert.equal(f.wf(b, w.wid).journal.loaded, true);
   assert.equal(await readFile(path, 'utf8'), good, 'rewritten from the decoded journal');
   // A valid record for other bytes (another last line).
   await f.close();
+  await rm(settledIndexPath(f.dir), { force: true });
   const record = readCache(path)!;
   writeCache(path, { ...record, journal: { ...(record.journal as object), tail: '00000000' } }, journalPath(f.dir, w.wid));
   b = await f.boot();
@@ -257,6 +259,7 @@ test('old numeric settled caches safely miss and rebuild from source journal; ad
   assert.equal(typeof current.journal.dev, 'string');
 
   // Legacy numeric cache (rounded float64 ino without lossless decimal string IDs) safely misses and rebuilds.
+  await rm(settledIndexPath(f.dir), { force: true });
   writeCache(path, { ...current, journal: { ino: 9007199254740992, size: current.journal.size, count: current.journal.count, tail: current.journal.tail, tailLength: current.journal.tailLength } }, jPath);
   assert.equal(readSettled(f.dir, w.wid), undefined);
   const rebuiltBoot = await f.boot(), rebuiltWf = f.wf(rebuiltBoot, w.wid);
