@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.4
+
+- **Sub-second evaluator retirement & consolidated settled-cache startup recovery (#18)**:
+  - Replace the quadratic `O(E * N)` `entries.some(...)` scan in `EvaluatorClient.retire()` with a single-pass `Set` and targeted `eval-tracked` `Map`, eliminating multi-second CPU stalls on both startup and graceful shutdown for large orchestrator ledgers.
+  - Consolidate active workflows' settled records into a rebuildable CRC32-framed V8 binary index (`cache/settled/index.bin`) while preserving per-workflow write-through `cache/settled/<wid>.json` files for crash-safe runtime updates and fallback, invalidating immediately on journal appends, drops, or pruning.
+  - Switch `openLazyJournal()` to async `fs/promises` single-read tail verification (preserving lossless 64-bit `fstatIdentitySync` identity and tail CRC32 checks) and run read-only settled verification in `Store.recover()` with bounded concurrency (`32`) plus automatic serial throttling on `EMFILE`/`ENFILE` descriptor pressure so tight `RLIMIT_NOFILE` environments never degrade to eager recovery.
+  - Avoid capturing `Workflow` instances in `journal.onAppend` closures and detach `onAppend` in `Store.drop()` so pruned workflows are promptly eligible for garbage collection.
+
 ## 1.8.3
 
 - **Fast orchestrator startup recovery & cold `status` reads (#17)**:
