@@ -506,8 +506,9 @@ export class Store {
     for (const name of cached) if (name.startsWith(`${wid}.json.`) && name.endsWith('.tmp')) await rm(join(digestDir(this.ledgers.home), name), { force: true });
     await rm(join(factsDir(this.ledgers.home), wid), { recursive: true, force: true });
   }
-  /** Finish any interrupted pruned-workflow removals in one pass over the parent directories so already-removed
-   *  history costs zero per-workflow syscalls and at most one directory sync per mutated root. */
+  /** Finish any interrupted pruned-workflow removals in two phases: remove authoritative workflow/staging trees and
+   *  sync both roots once (retrying any prior interrupted or failed directory sync in O(1)), then scan derived cache
+   *  directories once so readers cannot publish a new digest for a still-live journal between scan and unlink. */
   private async removePruned(pruned: ReadonlySet<string>): Promise<void> {
     const home = this.ledgers.home;
     const wRoot = join(home, 'w'), stagingRoot = join(home, 'staging');
@@ -516,19 +517,45 @@ export class Store {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[];
       throw error;
     });
-    let wNames: string[], stagingNames: string[], digestNames: string[], settledNames: string[], factsNames: string[];
-    try {
-      [wNames, stagingNames, digestNames, settledNames, factsNames] = await Promise.all([
-        listOrEmpty(wRoot), listOrEmpty(stagingRoot), listOrEmpty(digests), listOrEmpty(settledRoot), listOrEmpty(facts),
-      ]);
-    } catch {
+    const fallbackAll = async () => {
       for (const wid of pruned) {
         try { await this.remove(wid); }
         catch (error) { console.error(`durable-subagents: removal of pruned workflow ${wid} failed, retrying at next start: ${String(error)}`); }
       }
+    };
+    let wNames: string[], stagingNames: string[];
+    try {
+      [wNames, stagingNames] = await Promise.all([listOrEmpty(wRoot), listOrEmpty(stagingRoot)]);
+    } catch {
+      await fallbackAll();
       return;
     }
     const wSet = new Set(wNames), stagingSet = new Set(stagingNames);
+    for (const wid of pruned) {
+      try {
+        const hasW = wSet.has(wid);
+        const rids = this.stagedRids(wid).filter(rid => !rid || rid === '.' || rid === '..' || stagingSet.has(encodeURIComponent(rid)));
+        if (!hasW && !rids.length) continue;
+        if (hasW) await rm(workflowDir(home, wid), { recursive: true, force: true });
+        for (const rid of rids) await rm(this.stagePath(rid), { recursive: true, force: true });
+      } catch (error) {
+        console.error(`durable-subagents: removal of pruned workflow ${wid} failed, retrying at next start: ${String(error)}`);
+      }
+    }
+    try { await syncDirectory(wRoot).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+    catch (error) { console.error(`durable-subagents: directory sync after pruned workflow removal failed: ${String(error)}`); }
+    try { await syncDirectory(stagingRoot).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+    catch (error) { console.error(`durable-subagents: directory sync after pruned staging removal failed: ${String(error)}`); }
+    // Phase 2: scan derived caches only after workflow journals are gone so concurrent readers cannot slip in a digest.
+    let digestNames: string[], settledNames: string[], factsNames: string[];
+    try {
+      [digestNames, settledNames, factsNames] = await Promise.all([
+        listOrEmpty(digests), listOrEmpty(settledRoot), listOrEmpty(facts),
+      ]);
+    } catch {
+      await fallbackAll();
+      return;
+    }
     const settledSet = new Set(settledNames), factsSet = new Set(factsNames);
     const digestJson = new Set<string>(), digestTmps = new Map<string, string[]>();
     for (const name of digestNames) {
@@ -547,18 +574,13 @@ export class Store {
         }
       }
     }
-    let removedW = false, removedStaging = false;
     for (const wid of pruned) {
-      const hasW = wSet.has(wid);
-      const rids = this.stagedRids(wid).filter(rid => !rid || rid === '.' || rid === '..' || stagingSet.has(encodeURIComponent(rid)));
       const hasDigest = digestJson.has(wid);
       const tmps = digestTmps.get(wid);
       const hasSettled = settledSet.has(`${wid}.json`);
       const hasFacts = factsSet.has(wid);
-      if (!hasW && !rids.length && !hasDigest && !tmps && !hasSettled && !hasFacts) continue;
+      if (!hasDigest && !tmps && !hasSettled && !hasFacts) continue;
       try {
-        if (hasW) { await rm(workflowDir(home, wid), { recursive: true, force: true }); removedW = true; }
-        for (const rid of rids) { await rm(this.stagePath(rid), { recursive: true, force: true }); removedStaging = true; }
         if (hasDigest) await rm(join(digests, `${wid}.json`), { force: true });
         if (hasSettled) await rm(settledPath(home, wid), { force: true });
         if (tmps) for (const name of tmps) await rm(join(digests, name), { force: true });
@@ -566,14 +588,6 @@ export class Store {
       } catch (error) {
         console.error(`durable-subagents: removal of pruned workflow ${wid} failed, retrying at next start: ${String(error)}`);
       }
-    }
-    if (removedW) {
-      try { await syncDirectory(wRoot).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
-      catch (error) { console.error(`durable-subagents: directory sync after pruned workflow removal failed: ${String(error)}`); }
-    }
-    if (removedStaging) {
-      try { await syncDirectory(stagingRoot).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
-      catch (error) { console.error(`durable-subagents: directory sync after pruned staging removal failed: ${String(error)}`); }
     }
   }
   /** A1, A5: Restore committed revisions; the engine reconciles pending retirement intents. A pruned wid is never

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import fsp from 'node:fs/promises';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openJournal } from '../../../src/kernel/journal.ts';
 import { publishRequest } from '../../../src/kernel/mailbox.ts';
@@ -51,7 +53,7 @@ test('Store.recover finishes interrupted pruned removals in one pass and skips a
   await writeFile(join(digestDir(home), `${leftoverWid}.json`), '{}');
   await writeFile(join(digestDir(home), `${leftoverWid}.json.999.tmp`), '{}');
   await writeFile(join(digestDir(home), '01KEEP00000000000000000001.json'), '{}');
-  await mkdir(join(home, 'cache', 'settled'), { recursive: true });
+  await mkdir(dirname(settledPath(home, leftoverWid)), { recursive: true });
   await writeFile(settledPath(home, leftoverWid), '{}');
   await mkdir(join(factsDir(home), leftoverWid), { recursive: true });
   await writeFile(join(factsDir(home), leftoverWid, 'a@1.json'), '{}');
@@ -67,6 +69,77 @@ test('Store.recover finishes interrupted pruned removals in one pass and skips a
   assert.equal(existsSync(settledPath(home, leftoverWid)), false);
   assert.equal(existsSync(join(factsDir(home), leftoverWid)), false);
   assert.equal(existsSync(join(digestDir(home), '01KEEP00000000000000000001.json')), true, 'unrelated digest untouched');
+});
+
+test('Store.recover removes digests written by a concurrent reader before unlink, retries directory sync on next start, and isolates malformed rids', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'dsa-perf-pruned-edge-'));
+  const orch = await openJournal(orchLedger(home));
+  const store = new Store({ home, orch, config: {} });
+  t.after(async () => { await store.close(); await orch.close(); await rm(home, { recursive: true, force: true }); });
+
+  // 1. Concurrent reader publishes a digest just before workflowDir is unlinked.
+  const raceWid = '01RACE00000000000000000001', raceRid = 'rid-race';
+  await orch.append('create-intent', { rid: raceRid, wid: raceWid, origin: 'cli:test', cwd: home, snapshot: { path: `staging/${raceRid}/snapshot.json`, hash: 'h' } });
+  await orch.append('pruned', { rid: 'prune-race', wid: raceWid, endedAt: 1, bytes: 1 });
+  await mkdir(workflowDir(home, raceWid), { recursive: true });
+  await writeFile(journalPath(home, raceWid), '');
+  await mkdir(join(home, 'staging', raceRid), { recursive: true });
+
+  // 2. Malformed lone-surrogate rid in one pruned workflow must not block removal of another pruned workflow.
+  const badWid = '01BADRID000000000000000001', goodWid = '01GOODRID00000000000000001';
+  await orch.append('create-intent', { rid: '\ud800', wid: badWid, origin: 'cli:test', cwd: home, snapshot: { path: 'staging/bad/snapshot.json', hash: 'h' } });
+  await orch.append('pruned', { rid: 'prune-bad', wid: badWid, endedAt: 1, bytes: 1 });
+  await orch.append('create-intent', { rid: 'rid-good', wid: goodWid, origin: 'cli:test', cwd: home, snapshot: { path: 'staging/rid-good/snapshot.json', hash: 'h' } });
+  await orch.append('pruned', { rid: 'prune-good', wid: goodWid, endedAt: 1, bytes: 1 });
+  await mkdir(workflowDir(home, goodWid), { recursive: true });
+
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
+
+  const origRm = fsp.rm;
+  const origOpen = fsp.open;
+  const syncPaths: string[] = [];
+  let failSyncOnce = true;
+  t.mock.method(fsp, 'rm', async (...args: Parameters<typeof fsp.rm>) => {
+    if (String(args[0]) === workflowDir(home, raceWid)) {
+      // Simulate a concurrent reader publishing a digest right before the journal directory is unlinked.
+      await mkdir(digestDir(home), { recursive: true });
+      await writeFile(join(digestDir(home), `${raceWid}.json`), '{"race":true}');
+    }
+    return origRm(...args);
+  });
+  t.mock.method(fsp, 'open', async (...args: Parameters<typeof fsp.open>) => {
+    const handle = await origOpen(...args);
+    const p = String(args[0]);
+    if (p === join(home, 'w') || p === join(home, 'staging')) {
+      const origSync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        syncPaths.push(p);
+        if (failSyncOnce) throw Object.assign(new Error('EIO: simulated sync failure'), { code: 'EIO' });
+        return origSync();
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { syncBuiltinESMExports(); });
+
+  await store.recover();
+  assert.equal(existsSync(workflowDir(home, raceWid)), false);
+  assert.equal(existsSync(join(digestDir(home), `${raceWid}.json`)), false, 'digest published before unlink is still removed in phase 2');
+  assert.equal(existsSync(workflowDir(home, goodWid)), false, 'malformed rid in one pruned workflow did not block another');
+  assert.ok(errors.some(e => e.includes(badWid) && e.includes('URI malformed')), 'malformed rid error logged per-wid');
+  if (process.platform !== 'win32') {
+    assert.deepEqual(syncPaths, [join(home, 'w'), join(home, 'staging')]);
+  }
+
+  // Next recover retries directory sync even though no pruned files remain on disk.
+  failSyncOnce = false;
+  syncPaths.length = 0;
+  await store.recover();
+  if (process.platform !== 'win32') {
+    assert.deepEqual(syncPaths, [join(home, 'w'), join(home, 'staging')], 'directory sync retried on subsequent start');
+  }
 });
 
 test('settled lazy workflow recovery does not read pins.json on boot but still verifies tampered pins on ready()', async t => {
