@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.3
+
+- **Fast orchestrator startup recovery & cold `status` reads (#17)**:
+  - Replace the quadratic `O(pruned * digests)` per-workflow `Store.remove()` loop during `Store.recover()` with a two-phase batch pass (`Store.removePruned()`): remove any remaining pruned workflow/staging trees and perform a single `O(1)` `syncDirectory` on `w/` and `staging/` (preserving crash/EIO sync retry durability and per-workflow error isolation), then scan derived cache directories (`digests`, `settled`, `facts`) once after workflow journals are gone so concurrent readers cannot slip in a stale digest.
+  - Skip reading and immediately discarding `pinned/pins.json` during `Store.materialize()` for settled lazy workflows; `scriptPath` is computed deterministically and `pins` remain behind the lazy accessor until on-demand reads or `store.ready()` full-hash verification.
+  - Persist settled workflow marks (`(dev, ino, size, origin?, session?)`) in a rebuildable CRC-checked binary cache (`cache/settled-marks.bin`, keyed by `digestVersion()` and `home`), eliminating per-workflow digest file reads on cold `status` / fresh sessions while invalidating immediately on any journal change or replacement.
+
 ## 1.8.2
 
 - **Prevent post-error zombie journal writes & lock release races (#15, #16)**:
